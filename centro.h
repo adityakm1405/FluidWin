@@ -474,16 +474,13 @@ inline auto Motore::renderPannello() -> bool {
     const float hv = (float)phVis;
     if (!centroDalDock) {
         const D2D1_RECT_F fondo = {0.5f, 0.5f, PW - 0.5f, hv - 0.5f};
-        if (slotCorrente == 0 && vetroCentroComposto && vetroPannello == vetroCentroSeparato) {
-            const D2D1_COLOR_F tinta = !coloreAuto ? coloreFondo :
-                scuro ? D2D1::ColorF(.12f, .12f, .14f) : D2D1::ColorF(1, 1, 1);
-            // Il blur/saturazione arrivano dal backdrop Composition; qui si applicano tinta e bordo con gli stessi
-            // valori del dock. Non coprire il vetro con il vecchio fondo opaco del pannello.
-            vetrodock::disegnaSuperficie(dc, pennello, fondo, RAGGIO, dpi, tinta,
-                                         opacita / 100.0f, luceBordo / 100.0f);
-        } else {
-            disegnaFondo(fondo, scuro, 1.0f, coloreAuto ? nullptr : &coloreFondo);
-        }
+        const D2D1_COLOR_F tinta = !coloreAuto ? coloreFondo :
+            scuro ? D2D1::ColorF(.12f, .12f, .14f) : D2D1::ColorF(1, 1, 1);
+        // Anche il pannello separato usa esattamente la superficie del Dock, sia con il backdrop
+        // Composition sia col vetro Acrylic di fallback. Cosi' le tessere mantengono lo stesso
+        // riempimento visivo in entrambe le modalita' senza modificarne l'opacita'.
+        vetrodock::disegnaSuperficie(dc, pennello, fondo, RAGGIO, dpi, tinta,
+                                     opacita / 100.0f, luceBordo / 100.0f);
     }
     elementi.clear();
     dc->PushAxisAlignedClip({0, 0, PW, hv}, D2D1_ANTIALIAS_MODE_ALIASED);
