@@ -177,11 +177,9 @@ inline auto Motore::altezzaVista(int tipo) const -> float {
     else if (tipo == P_APPUNTI) h = altezzaAppunti() + testa;
     else if (tipo == P_WIFI) h = altezzaWifi() + testa;
     else h = altezzaControllo();
-    if (tipo == P_CONTROLLO && verticale()) {
-        if (centroDalDock && !IsRectEmpty(&baseVetroCentro)) {
-            const float vetroH = std::min(float(baseVetroCentro.bottom - baseVetroCentro.top), altezzaMassimaP());
-            h = std::max(h, vetroH);
-        } else h = phDisponibile;
+    if (tipo == P_CONTROLLO && verticale() && centroDalDock && !IsRectEmpty(&baseVetroCentro)) {
+        const float vetroH = std::min(float(baseVetroCentro.bottom - baseVetroCentro.top), altezzaMassimaP());
+        h = std::max(h, vetroH);
     }
     return std::min(h, altezzaMassimaP());
 }
@@ -371,15 +369,14 @@ inline auto Motore::posizionaPannello(double k) -> void {
         metaVetroCentro = r;
         aperturaVetroCentro = k;
         applicaVetroCentro();
-        SetWindowPos(pannello, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
-        const float u = float(std::clamp((k - .64) / .36, 0.0, 1.0));
+        SetWindowPos(pannello, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                     SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        const float u = float(std::clamp(k, 0.0, 1.0));
         effettoP->SetOpacity(u * u * (3 - 2 * u) * pOpContenuto);
         visualP->SetTransform(D2D1::Matrix3x2F::Identity());
-        visualP->SetClip(D2D1::RectF(float(std::max(0L, rettVetro.left - r.left)),
-                                     float(std::max(0L, rettVetro.top - r.top)),
-                                     float(std::max(0L, rettVetro.right - r.left)),
-                                     float(std::max(0L, rettVetro.bottom - r.top))));
+        // The Dock glass is a separate background HWND. Clipping this panel visual to the
+        // expanded glass rectangle can clip away its contents, especially with a vertical Dock.
+        visualP->SetClip(static_cast<IDCompositionClip*>(nullptr));
         dcomp->Commit();
         return;
     }
@@ -1286,14 +1283,13 @@ inline auto Motore::disegnaControllo(bool scuro, D2D1_COLOR_F ink) -> void {
     const bool cp = controlloCompatto();
     const auto& misure = cp ? controlloStretto : controlloNormale;
     const float th = misure.tessera * dpi, tg = misure.spazioRiga * dpi, sh = misure.cursore * dpi;
-    const float m = 12 * dpi, larg = PW - 2 * (16 * dpi), mezzo = (larg - 10 * dpi) / 2;
-    const float ex = verticale() ? std::max(0.0f, PH - altezzaControllo()) : 0.0f;
+    const float larg = PW - 2 * (16 * dpi), mezzo = (larg - 10 * dpi) / 2;
     const D2D1_COLOR_F tenue = {ink.r, ink.g, ink.b, ink.a * 0.58f};
     pennello->SetColor(ink);
     scrivi(testi::t(L"Impostazioni rapide", L"Quick settings"), fmtTitolo, {16*dpi, 5*dpi, PW-16*dpi, 29*dpi});
     pennello->SetColor(tenue);
     scrivi(testoDataLunga, fmtSotto, {17*dpi, 28*dpi, PW-16*dpi, 46*dpi});
-    float y = m + ex * 0.16f;
+    float y = 50 * dpi;   // spazio fisso per titolo e data; le tessere iniziano sotto la testata
     // Wi-Fi: interruttore vero se c'e' la scheda; senza (PC col cavo) lo stato della rete, e il clic apre le impostazioni
     const int wf = sis.wifi, bt = sis.bluetooth;
     if (wf >= 0) piastrella({16 * dpi, y, 16 * dpi + mezzo, y + th}, A_RETE, wf == 1, L"Wi-Fi",
@@ -1337,7 +1333,7 @@ inline auto Motore::disegnaControllo(bool scuro, D2D1_COLOR_F ink) -> void {
     }
 
     // volume: capsula riempita di bianco come su iOS; si trascina, la rotella regola, l'altoparlante disattiva
-    y += th + 12 * dpi + ex * 0.24f;
+    y += th + 12 * dpi;
     const D2D1_RECT_F rv = {16 * dpi, y, PW - 16 * dpi, y + sh};
     const float rr = sh / 2, v = (audioOk && !muto) ? volume : 0.0f;
     aggiungi(rv, A_VOLUME, 0);
@@ -1447,15 +1443,17 @@ inline auto Motore::disegnaControllo(bool scuro, D2D1_COLOR_F ink) -> void {
     }
 
     // uscita audio
-    y += sh + 6 * dpi + ex * 0.22f;
-    const D2D1_RECT_F ru = {8 * dpi, y, PW * .52f, y + 32 * dpi};
+    y += sh + 6 * dpi;
+    const float margineUscita = 16 * dpi, spazioUscita = 10 * dpi;
+    const float larghezzaColonnaUscita = (PW - 2 * margineUscita - spazioUscita) / 2;
+    const D2D1_RECT_F ru = {margineUscita, y, margineUscita + larghezzaColonnaUscita, y + 32 * dpi};
     evidenzia(aggiungi(ru, A_AUDIO, 0), ru, scuro, 6 * dpi);
     pennello->SetColor({ink.r, ink.g, ink.b, ink.a * 0.62f});
-    scrivi(testi::t(L"Uscita", L"Output"), fmtSotto, {16 * dpi, y, 76 * dpi, y + 32 * dpi});
+    scrivi(testi::t(L"Uscita", L"Output"), fmtSotto, {ru.left, y, ru.left + 60 * dpi, y + 32 * dpi});
     pennello->SetColor(ink);
-    scrivi(nomeUscita.empty() ? std::wstring(testi::t(L"Nessun dispositivo", L"No device")) : nomeUscita, fmtVoce, {56 * dpi, y, ru.right - 24 * dpi, ru.bottom});
+    scrivi(nomeUscita.empty() ? std::wstring(testi::t(L"Nessun dispositivo", L"No device")) : nomeUscita, fmtVoce, {ru.left + 42 * dpi, y, ru.right - 22 * dpi, ru.bottom});
     chevronDestra(ru.right - 12 * dpi, y + 16 * dpi);
-    const D2D1_RECT_F re = {ru.right + 6*dpi, y, PW - 16*dpi, ru.bottom};
+    const D2D1_RECT_F re = {ru.right + spazioUscita, y, PW - margineUscita, ru.bottom};
     const bool risparmio = risparmioEnergiaAttivo();
     pennello->SetColor(risparmio ? D2D1::ColorF(.1f,.65f,.32f,.30f) :
                       D2D1::ColorF(ink.r,ink.g,ink.b,.08f));
@@ -1467,7 +1465,7 @@ inline auto Motore::disegnaControllo(bool scuro, D2D1_COLOR_F ink) -> void {
     scrivi(testi::t(testoEnergia,testoEnergy),fmtNome,re);
 
     // scorciatoie tonde
-    y += 32 * dpi + 10 * dpi + ex * 0.22f;
+    y += 32 * dpi + 10 * dpi;
     const wchar_t* nomi[4] = {testi::t(L"Widget", L"Widget"), testi::t(L"In background", L"In background"), testi::t(L"Notifiche", L"Notifications"), testi::t(L"Appunti", L"Clipboard")};
     const Azione az[4] = {A_WIDGET, A_SFONDO, A_NOTIFICHE, A_APPUNTI};
     const float mezzaCella = larg / 8;

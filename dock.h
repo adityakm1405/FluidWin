@@ -3699,7 +3699,7 @@ private:
     struct MisureControllo {
         float tessera, spazioRiga, cursore, raggioScorciatoia;
         float altezza(int extra) const {
-            return 12 + 4*tessera + 3*spazioRiga + 12 + cursore + extra*(6+cursore)
+            return 50 + 4*tessera + 3*spazioRiga + 12 + cursore + extra*(6+cursore)
                    + 6 + 32 + 10 + 2*raggioScorciatoia + 4 + 18 + 10;
         }
     };
