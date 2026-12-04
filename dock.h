@@ -488,7 +488,6 @@ public:
         scambiaScheda(); const bool seconda = creaPannello(inst); scambiaScheda();   // scheda 1 (sta in ltra)
         if (!seconda) return false;
         if (!creaLauncher(inst)) return false;
-        avvisiRisparmio = RegisterPowerSettingNotification(icone, &guidRisparmio, DEVICE_NOTIFY_WINDOW_HANDLE);
         notch.clic = [this] { apriCentro(P_NOTIFICHE); };   // un clic sul notch: le notifiche
         notch.apriMusica = [this](const std::wstring& a) { apriAppMusica(a); };   // un clic sulla musica: la sua app
         notch.crea(inst);
@@ -537,7 +536,6 @@ public:
     }
 
     void chiudi() {
-        if(avvisiRisparmio){UnregisterPowerSettingNotification(avvisiRisparmio);avvisiRisparmio=nullptr;}
         sfondoDock.chiudi(); vetroComposto = false;
         sfondoCentro.chiudi(); vetroCentroComposto = false; vetroCentroSeparato = nullptr;
         fermaIcone();
@@ -3556,7 +3554,6 @@ private:
     widget::Istantanea wid;              // l'ultima copia, per il disegno
     jumplist::Indice jumpList;           // comandi delle app (tasto destro sulle icone), letti dai file di Windows
     IDWriteTextFormat* fmtNotizia = nullptr;
-    enum Azione { A_APP, A_TUTTE, A_RETE, A_BLUETOOTH, A_VOLUME, A_MUTO, A_AUDIO, A_SCHERMO, A_ENERGIA, A_RISPARMIO, A_IMPOSTAZIONI,
                   A_NOTIFICA, A_RIMUOVI, A_CANCELLA, A_IMPOST_NOTIFICHE, A_TEMA, A_FLUIDWIN, A_LUMINOSITA,
                   A_WIDGET, A_SFONDO, A_NOTIZIA, A_NOTIFICHE, A_INDIETRO, A_SVEGLIO, A_SILENZIO, A_TIMER, A_MICROFONO,
                   A_MIXER_VOL, A_MIXER_MUTO, A_MIXER_PRED, A_ALTRE_USCITE,
@@ -3581,12 +3578,6 @@ private:
     void scegliLuogo(int i);
     void menuFonte(const D2D1_RECT_F& r);
     sistema::Sistema sis;                // Wi-Fi, Bluetooth e luminosita' (letti e cambiati in un thread a parte)
-    static constexpr GUID guidRisparmio{0x550e8400,0xe29b,0x41d4,{0xa7,0x16,0x44,0x66,0x55,0x44,0x00,0x00}};
-    HPOWERNOTIFY avvisiRisparmio = nullptr;
-    int statoRisparmio = -1;
-    bool risparmioEnergiaAttivo() const {
-        return statoRisparmio < 0 ? sistema::Sistema::risparmioEnergia() : statoRisparmio != 0;
-    }
     double temaK = -1;                   // simbolo del tema: 0 sole (chiaro) .. 1 luna (scuro), animato
     bool trascinaLum = false;
     // notifiche (pannello dell'ora)
@@ -4924,20 +4915,6 @@ private:
         Motore* d = gIstanza();
         if (!d) return DefWindowProcW(h, m, w, l);
         switch (m) {
-            case WM_POWERBROADCAST:
-                if (w == PBT_POWERSETTINGCHANGE && l) {
-                    const auto* avviso = reinterpret_cast<const POWERBROADCAST_SETTING*>(l);
-                    if (avviso->PowerSetting == guidRisparmio && avviso->DataLength == sizeof(DWORD)) {
-                        DWORD stato;
-                        memcpy(&stato,avviso->Data,sizeof(stato));
-                        d->statoRisparmio = stato != 0;
-                        const int slot = d->slotCorrente;
-                        d->usa(0);
-                        if (d->pannelloTipo == P_CONTROLLO) d->pDirty = true;
-                        d->usa(slot);
-                    }
-                }
-                return TRUE;
             case WM_MOUSEMOVE: {
                 if (d->presaDock) { d->aggiornaPresa(); return 0; }
                 d->diagMosse++;

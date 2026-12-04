@@ -1446,25 +1446,13 @@ inline auto Motore::disegnaControllo(bool scuro, D2D1_COLOR_F ink) -> void {
 
     // uscita audio
     y += sh + 6 * dpi;
-    const float margineUscita = 16 * dpi, spazioUscita = 10 * dpi;
-    const float larghezzaColonnaUscita = (PW - 2 * margineUscita - spazioUscita) / 2;
-    const D2D1_RECT_F ru = {margineUscita, y, margineUscita + larghezzaColonnaUscita, y + 32 * dpi};
+    const D2D1_RECT_F ru = {16 * dpi, y, PW - 16 * dpi, y + 32 * dpi};
     evidenzia(aggiungi(ru, A_AUDIO, 0), ru, scuro, 6 * dpi);
     pennello->SetColor({ink.r, ink.g, ink.b, ink.a * 0.62f});
     scrivi(testi::t(L"Uscita", L"Output"), fmtSotto, {ru.left, y, ru.left + 60 * dpi, y + 32 * dpi});
     pennello->SetColor(ink);
     scrivi(nomeUscita.empty() ? std::wstring(testi::t(L"Nessun dispositivo", L"No device")) : nomeUscita, fmtVoce, {ru.left + 42 * dpi, y, ru.right - 22 * dpi, ru.bottom});
     chevronDestra(ru.right - 12 * dpi, y + 16 * dpi);
-    const D2D1_RECT_F re = {ru.right + spazioUscita, y, PW - margineUscita, ru.bottom};
-    const bool risparmio = risparmioEnergiaAttivo();
-    pennello->SetColor(risparmio ? D2D1::ColorF(.1f,.65f,.32f,.30f) :
-                      D2D1::ColorF(ink.r,ink.g,ink.b,.08f));
-    dc->FillRoundedRectangle({re,8*dpi,8*dpi},pennello);
-    evidenzia(aggiungi(re, A_RISPARMIO, 0),re,scuro,8*dpi);
-    const auto testoEnergia = risparmio ? L"Risparmio energia ✓" : L"Risparmio energia";
-    const auto testoEnergy = risparmio ? L"Energy saver ✓" : L"Energy saver";
-    pennello->SetColor(ink);
-    scrivi(testi::t(testoEnergia,testoEnergy),fmtNome,re);
 
     // scorciatoie tonde
     y += 32 * dpi + 10 * dpi;
@@ -2410,10 +2398,6 @@ inline auto Motore::eseguiPannello(const Elemento& e) -> void {
         }
         case A_SCHERMO:      chiudiPannello(); apriPagina(L"ms-settings:display"); break;
         case A_ENERGIA:      chiudiPannello(); apriPagina(L"ms-settings:powersleep"); break;
-        case A_RISPARMIO:
-            if (!sistema::Sistema::cambiaRisparmioEnergia(!risparmioEnergiaAttivo()))
-                scrivi("risparmio energia: comando diretto non disponibile");
-            break;
         case A_IMPOSTAZIONI: chiudiPannello(); apriPagina(L"ms-settings:"); break;
         case A_NOTIFICA:
             // come toccare una notifica: si apre l'app e la notifica se ne va
