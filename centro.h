@@ -177,7 +177,7 @@ inline auto Motore::altezzaVista(int tipo) const -> float {
     // Non usare l'altezza del vetro del dock: cambia con l'ingrandimento hover.
     const float altezza = std::min(h, altezzaMassimaP());
     return tipo == P_CONTROLLO && centroDalDock && verticale()
-        ? std::max(1.0f, altezza - std::round(6.0f * dpi))
+        ? std::max(1.0f, altezza - std::round(4.0f * dpi))
         : altezza;
 }
 
