@@ -1595,13 +1595,215 @@ private:
     UINT larghezzaSuperficieCentro = 0;
     double aperturaVetroCentro = 0;
     bool centroDalDock = false, launcherDalDock = false;
-    // La superficie composta segue il dock e si allarga fino al pannello quando il centro si apre.
+
+    // Sagoma condivisa per i dock laterali: il dock mantiene il proprio rettangolo,
+    // mentre il pannello si aggiunge sul lato interno con un raccordo concavo.
+    RECT formaDockCentro{}, formaPannelloCentro{};
+    bool formaCentroDockAttiva = false, regioneCentroDockApplicata = false;
+    RECT ultimaFormaDockCentro{}, ultimaFormaPannelloCentro{};
+    RECT ultimaPienaFormaCentro{}, ultimaFinestraFormaCentro{};
+    LONG ultimoRaggioFormaCentro = -1;
+    int ultimoLatoFormaCentro = -1;
+
+    HRGN creaRegioneUnioneCentro(const RECT& dock, const RECT& pannello, const RECT& pieno) const {
+        const bool dockSinistra = lato == 2;
+        const LONG larghezza = pieno.right - pieno.left;
+        const LONG altezza = pieno.bottom - pieno.top;
+        if (larghezza <= 0 || altezza <= 0) return nullptr;
+
+        // Normalizza il tracciato con il dock a sinistra; per il dock sul bordo destro,
+        // le coordinate X vengono specchiate prima di generare la regione.
+        const LONG dl = dockSinistra ? dock.left - pieno.left : pieno.right - dock.right;
+        const LONG dr = dockSinistra ? dock.right - pieno.left : pieno.right - dock.left;
+        const LONG pl = dockSinistra ? pannello.left - pieno.left : pieno.right - pannello.right;
+        const LONG pr = dockSinistra ? pannello.right - pieno.left : pieno.right - pannello.left;
+        const LONG dt = dock.top - pieno.top, db = dock.bottom - pieno.top;
+        const LONG pt = pannello.top - pieno.top, pb = pannello.bottom - pieno.top;
+
+        if (std::abs(dr - pl) > 1 || std::abs(db - pb) > 1 ||
+            dr <= dl || pr <= pl || db <= dt || pb <= pt) return nullptr;
+
+        LONG r = (LONG)std::lround(RAGGIO);
+        const LONG differenza = std::abs(pt - dt);
+        if (differenza < 2) {
+            // Stessa altezza: il bordo superiore diventa continuo.
+            r = std::min({r, (pr - dl) / 2, (db - dt) / 2});
+        } else {
+            r = std::min({r, (dr - dl) / 2, (pr - pl) / 2, (db - dt) / 2,
+                          (pb - pt) / 2, differenza / 2});
+        }
+        if (r < 1) return nullptr;
+
+        HDC dcPath = CreateCompatibleDC(nullptr);
+        if (!dcPath) return nullptr;
+        SetMapMode(dcPath, MM_TEXT);
+        SetPolyFillMode(dcPath, WINDING);
+        bool ok = BeginPath(dcPath) != FALSE;
+        const LONG curva = (LONG)std::lround(r * 0.55228475);
+        auto px = [&](LONG x) -> LONG { return dockSinistra ? x : larghezza - x; };
+        auto punto = [&](LONG x, LONG y) -> POINT { return {px(x), y}; };
+        auto move = [&](LONG x, LONG y) {
+            if (ok && !MoveToEx(dcPath, px(x), y, nullptr)) ok = false;
+        };
+        auto line = [&](LONG x, LONG y) {
+            if (ok && !LineTo(dcPath, px(x), y)) ok = false;
+        };
+        auto curvaA = [&](LONG x1, LONG y1, LONG x2, LONG y2, LONG x3, LONG y3) {
+            if (!ok) return;
+            POINT punti[3]{punto(x1,y1), punto(x2,y2), punto(x3,y3)};
+            if (!PolyBezierTo(dcPath, punti, 3)) ok = false;
+        };
+
+        if (differenza < 2) {
+            // Unico profilo esterno se dock e pannello hanno la stessa altezza.
+            move(dl + r, dt);
+            line(pr - r, dt);
+            curvaA(pr - r + curva, dt, pr, dt + r - curva, pr, dt + r);
+            line(pr, db - r);
+            curvaA(pr, db - r + curva, pr - r + curva, db, pr - r, db);
+            line(dl + r, db);
+            curvaA(dl + r - curva, db, dl, db - r + curva, dl, db - r);
+            line(dl, dt + r);
+            curvaA(dl, dt + r - curva, dl + r - curva, dt, dl + r, dt);
+        } else if (pt < dt) {
+            // Pannello piu' alto: raccordo concavo sullo spigolo superiore del dock.
+            move(dr + r, pt);
+            line(pr - r, pt);
+            curvaA(pr - r + curva, pt, pr, pt + r - curva, pr, pt + r);
+            line(pr, db - r);
+            curvaA(pr, db - r + curva, pr - r + curva, db, pr - r, db);
+            line(dl + r, db);
+            curvaA(dl + r - curva, db, dl, db - r + curva, dl, db - r);
+            line(dl, dt + r);
+            curvaA(dl, dt + r - curva, dl + r - curva, dt, dl + r, dt);
+            line(dr - r, dt);
+            curvaA(dr - r + curva, dt, dr, dt - r + curva, dr, dt - r);
+            line(dr, pt + r);
+            curvaA(dr, pt + r - curva, dr + r - curva, pt, dr + r, pt);
+        } else {
+            // Pannello piu' basso: raccordo concavo piu' in basso sul fianco del dock.
+            move(dl + r, dt);
+            line(dr - r, dt);
+            curvaA(dr - r + curva, dt, dr, dt + r - curva, dr, dt + r);
+            line(dr, pt - r);
+            curvaA(dr, pt - r + curva, dr + r - curva, pt, dr + r, pt);
+            line(pr - r, pt);
+            curvaA(pr - r + curva, pt, pr, pt + r - curva, pr, pt + r);
+            line(pr, db - r);
+            curvaA(pr, db - r + curva, pr - r + curva, db, pr - r, db);
+            line(dl + r, db);
+            curvaA(dl + r - curva, db, dl, db - r + curva, dl, db - r);
+            line(dl, dt + r);
+            curvaA(dl, dt + r - curva, dl + r - curva, dt, dl + r, dt);
+        }
+
+        if (ok && !CloseFigure(dcPath)) ok = false;
+        if (ok && !EndPath(dcPath)) ok = false;
+        HRGN regione = ok ? PathToRegion(dcPath) : nullptr;
+        if (!ok) AbortPath(dcPath);
+        DeleteDC(dcPath);
+        return regione;
+    }
+
+    bool aggiornaRegioneVetroCentro(HWND h, const RECT& pieno, const RECT& finestra) {
+        if (h != vetro) return false;
+        const bool valida = formaCentroDockAttiva && centroDalDock && verticale() &&
+                            (lato == 2 || lato == 3) &&
+                            !IsRectEmpty(&formaDockCentro) && !IsRectEmpty(&formaPannelloCentro);
+        if (!valida) {
+            if (regioneCentroDockApplicata) SetWindowRgn(h, nullptr, FALSE);
+            regioneCentroDockApplicata = false;
+            return false;
+        }
+
+        const LONG raggio = (LONG)std::lround(RAGGIO);
+        if (regioneCentroDockApplicata &&
+            EqualRect(&formaDockCentro, &ultimaFormaDockCentro) &&
+            EqualRect(&formaPannelloCentro, &ultimaFormaPannelloCentro) &&
+            EqualRect(&pieno, &ultimaPienaFormaCentro) &&
+            EqualRect(&finestra, &ultimaFinestraFormaCentro) &&
+            raggio == ultimoRaggioFormaCentro && lato == ultimoLatoFormaCentro) return true;
+
+        HRGN regione = creaRegioneUnioneCentro(formaDockCentro, formaPannelloCentro, pieno);
+        if (!regione) {
+            if (regioneCentroDockApplicata) SetWindowRgn(h, nullptr, FALSE);
+            regioneCentroDockApplicata = false;
+            return false;
+        }
+
+        // SetWindowRgn usa coordinate locali alla finestra; il vetro composto puo' essere
+        // piu' grande della porzione che ricade sul monitor.
+        if (OffsetRgn(regione, pieno.left - finestra.left, pieno.top - finestra.top) == ERROR) {
+            DeleteObject(regione);
+            if (regioneCentroDockApplicata) SetWindowRgn(h, nullptr, FALSE);
+            regioneCentroDockApplicata = false;
+            return false;
+        }
+        HRGN visibile = CreateRectRgn(0, 0, finestra.right - finestra.left, finestra.bottom - finestra.top);
+        if (!visibile || CombineRgn(regione, regione, visibile, RGN_AND) == ERROR) {
+            if (visibile) DeleteObject(visibile);
+            DeleteObject(regione);
+            if (regioneCentroDockApplicata) SetWindowRgn(h, nullptr, FALSE);
+            regioneCentroDockApplicata = false;
+            return false;
+        }
+        DeleteObject(visibile);
+
+        if (!SetWindowRgn(h, regione, FALSE)) {
+            DeleteObject(regione);
+            if (regioneCentroDockApplicata) SetWindowRgn(h, nullptr, FALSE);
+            regioneCentroDockApplicata = false;
+            return false;
+        }
+
+        regioneCentroDockApplicata = true;
+        ultimaFormaDockCentro = formaDockCentro;
+        ultimaFormaPannelloCentro = formaPannelloCentro;
+        ultimaPienaFormaCentro = pieno;
+        ultimaFinestraFormaCentro = finestra;
+        ultimoRaggioFormaCentro = raggio;
+        ultimoLatoFormaCentro = lato;
+        return true;
+    }
+
+    // Il vetro condiviso usa l'unione delle due superfici, senza allungare il dock.
     void applicaVetroCentro() {
-        if (IsRectEmpty(&baseVetroCentro)) return;
-        RECT meta = baseVetroCentro;
-        if (centroDalDock || launcherDalDock) UnionRect(&meta, &baseVetroCentro, &metaVetroCentro);
-        auto passo = [&](LONG a, LONG b) { return LONG(std::lround(a + (b - a) * aperturaVetroCentro)); };
+        if (IsRectEmpty(&baseVetroCentro)) {
+            formaCentroDockAttiva = false;
+            return;
+        }
         const RECT& b = baseVetroCentro;
+        auto passo = [&](LONG a, LONG z) {
+            const double k = std::clamp(aperturaVetroCentro, 0.0, 1.0);
+            return LONG(std::lround(a + (z - a) * k));
+        };
+
+        if (centroDalDock && verticale() && (lato == 2 || lato == 3)) {
+            RECT p = metaVetroCentro;
+            if (lato == 2) {
+                p.left = b.right;
+                p.right = passo(b.right, metaVetroCentro.right);
+            } else {
+                p.right = b.left;
+                p.left = passo(b.left, metaVetroCentro.left);
+            }
+            p.top = passo(b.bottom, metaVetroCentro.top);
+            p.bottom = b.bottom;
+
+            RECT superficie = b;
+            formaCentroDockAttiva = p.right - p.left > 1 && p.bottom - p.top > 1;
+            if (formaCentroDockAttiva) {
+                formaDockCentro = b;
+                formaPannelloCentro = p;
+                UnionRect(&superficie, &b, &p);
+            }
+            aggiornaVetroSchermo(vetro, rettVetro, superficie);
+            return;
+        }
+
+        formaCentroDockAttiva = false;
+        RECT meta = b;
+        if (centroDalDock || launcherDalDock) UnionRect(&meta, &b, &metaVetroCentro);
         aggiornaVetroSchermo(vetro, rettVetro, {passo(b.left, meta.left), passo(b.top, meta.top),
                                                 passo(b.right, meta.right), passo(b.bottom, meta.bottom)});
     }
@@ -3048,7 +3250,7 @@ private:
         }
         piano();
         baseVetroCentro = aSchermo({fondoL, fondoT, fondoR, fondoB});
-        if (centroDalDock && !verticale()) {
+        if (centroDalDock) {
             const int slot = slotCorrente;
             usa(0);
             allineaPannelloAlDock();
@@ -4012,8 +4214,11 @@ private:
             }
             return;
         }
+        const bool formaRichiesta = h == vetro && formaCentroDockAttiva &&
+                                      centroDalDock && verticale() && (lato == 2 || lato == 3);
         if (h == vetro && vetroComposto &&
-            !sfondoDock.imposta((float)sfocatura, saturazione / 100.0f, dpi, RAGGIO,
+            !sfondoDock.imposta((float)sfocatura, saturazione / 100.0f, dpi,
+                                formaRichiesta ? 0.0f : RAGGIO,
                                pieno.right - pieno.left, pieno.bottom - pieno.top,
                                pieno.left - nuovo.left, pieno.top - nuovo.top)) {
             scrivi("vetro del dock: aggiornamento composizione fallito, uso acrilico di Windows");
@@ -4022,6 +4227,7 @@ private:
             vetroComposto = false;
             HWND acrilico = creaVetro(GetModuleHandleW(nullptr));
             if (acrilico) {
+                regioneCentroDockApplicata = false;
                 DestroyWindow(h);
                 h = vetro = acrilico;
                 BOOL sc = coloreAuto ? temaScuro() : fondoScuro;
@@ -4043,6 +4249,15 @@ private:
                          SWP_NOACTIVATE | SWP_NOREDRAW | (rimetti ? SWP_SHOWWINDOW : 0));
             if (rimetti) RemovePropW(h, VETRO_FUORI);
             vetroDaRiposizionare = true;
+        }
+        if (h == vetro) {
+            const bool formaRegionale = aggiornaRegioneVetroCentro(h, pieno, nuovo);
+            if (vetroComposto && formaRichiesta != formaRegionale) {
+                sfondoDock.imposta((float)sfocatura, saturazione / 100.0f, dpi,
+                                   formaRegionale ? 0.0f : RAGGIO,
+                                   pieno.right - pieno.left, pieno.bottom - pieno.top,
+                                   pieno.left - nuovo.left, pieno.top - nuovo.top);
+            }
         }
     }
 

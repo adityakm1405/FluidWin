@@ -135,14 +135,6 @@ inline auto Motore::apriPannello(int tipo) -> void {
     if (lato == 2) x1 = ic.right + stacco + (int)PW;
     else if (lato == 3) x1 = ic.left - stacco;
     rettPannello = lato == 1 ? RECT{x1 - (int)PW, y1, x1, y1 + (int)PH} : RECT{x1 - (int)PW, y1 - (int)PH, x1, y1};
-    if (centroDalDock && verticale()) {
-        // Il dock si allarga attorno al puntatore, ma il pannello resta ancorato al centro
-        // dello schermo. In questo modo il vetro animato non trascina le opzioni verticalmente.
-        const LONG centroSchermo = (schermo.top + schermo.bottom) / 2;
-        LONG top = centroSchermo - LONG(PH / 2);
-        top = std::clamp(top, schermo.top, std::max(schermo.top, schermo.bottom - LONG(PH)));
-        OffsetRect(&rettPannello, 0, top - rettPannello.top);
-    }
     posDietro = posObj = 0; gira = false; davanti = true; chiudiAlle = -1;
     posizionaPannello(0);
     ShowWindow(vetroPannello, centroDalDock ? SW_HIDE : SW_SHOWNOACTIVATE);
@@ -351,6 +343,26 @@ inline auto Motore::nascondiPannello() -> void {
 // mentre torna davanti gira larga da sinistra. Il vetro copre esattamente il contenuto trasformato.
 inline auto Motore::allineaPannelloAlDock() -> void {
     if (IsRectEmpty(&baseVetroCentro)) return;
+    if (verticale()) {
+        RECT r = rettPannello;
+        const LONG larghezza = r.right - r.left;
+        if (larghezza <= 0) return;
+        if (lato == 2) {
+            r.left = baseVetroCentro.right;
+            r.right = r.left + larghezza;
+        } else if (lato == 3) {
+            r.right = baseVetroCentro.left;
+            r.left = r.right - larghezza;
+        }
+        OffsetRect(&r, 0, baseVetroCentro.bottom - r.bottom);
+        if (!EqualRect(&r, &rettPannello)) {
+            rettPannello = r;
+            pDirty = true;
+        }
+        metaVetroCentro = rettPannello;
+        PW = float(larghezza);
+        return;
+    }
     const LONG sinistra = std::max(schermo.left, baseVetroCentro.left);
     const LONG destra = std::min(schermo.right, baseVetroCentro.right);
     const LONG massimo = std::min(LONG(larghezzaSuperficieCentro), schermo.right - schermo.left);
@@ -366,7 +378,7 @@ inline auto Motore::allineaPannelloAlDock() -> void {
 
 inline auto Motore::posizionaPannello(double k) -> void {
     if (slotCorrente == 0 && centroDalDock) {
-        if (!verticale()) allineaPannelloAlDock();
+        allineaPannelloAlDock();
         const RECT& r = rettPannello;
         metaVetroCentro = r;
         aperturaVetroCentro = k;
