@@ -125,6 +125,7 @@ inline auto Motore::apriPannello(int tipo) -> void {
     phDisponibile = verticale() ? std::max(200 * dpi, float(schermo.bottom - schermo.top) - 16 * dpi)
                                 : std::max(200 * dpi, (float)(lato == 1 ? schermo.bottom - y1 : y1 - schermo.top) - 12 * dpi);
     centroDalDock = tipo == P_CONTROLLO && centroUnito && vetro && !IsRectEmpty(&baseVetroCentro);
+    centroPrimoPresent = centroDalDock;
     preparaVista(tipo);
     PH = altezzaVista(tipo);
     phVis = PH; phVel = 0; tVista = -1; vistaPrima = P_NESSUNO; pRipreso = false; pFuocoAvuto = false;
@@ -330,6 +331,7 @@ inline auto Motore::altezzaControllo() const -> float {
 inline auto Motore::nascondiPannello() -> void {
     if (slotCorrente == 0 && centroDalDock) {
         centroDalDock = false;
+        centroPrimoPresent = false;
         aperturaVetroCentro = 0;
         applicaVetroCentro();
     }
