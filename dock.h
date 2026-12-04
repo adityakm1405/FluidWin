@@ -634,45 +634,6 @@ public:
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == (HRESULT)D2DERR_RECREATE_TARGET) perso = true;
     }
 
-    // DirectComposition puo' perdere il primo frame di una swap chain di composizione.
-    // Nel centro agganciato il vetro resta visibile, ma i comandi sembrano vuoti finche'
-    // un WM_MOUSEMOVE non provoca un secondo Present. Replica il recupero usato da Chromium:
-    // primo Present non sincronizzato, copia il buffer 1 nel buffer 0, poi Present sincronizzato.
-    HRESULT presentaPannello(UINT intervallo) {
-        if (slotCorrente != 0 || !centroDalDock || !centroPrimoPresent)
-            return scP->Present(intervallo, 0);
-
-        centroPrimoPresent = false;
-        HRESULT hr = scP->Present(0, 0);
-        if (FAILED(hr)) return hr;
-
-        ID3D11Texture2D* destinazione = nullptr;
-        ID3D11Texture2D* sorgente = nullptr;
-        const HRESULT hd = scP->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&destinazione);
-        const HRESULT hs = SUCCEEDED(hd)
-            ? scP->GetBuffer(1, __uuidof(ID3D11Texture2D), (void**)&sorgente) : hd;
-        const bool copiato = SUCCEEDED(hd) && SUCCEEDED(hs) && destinazione && sorgente;
-        if (copiato) {
-            ctx->CopyResource(destinazione, sorgente);
-            ctx->Flush();
-
-            // Attende una sola volta che la copia sia terminata prima del Present visibile.
-            IDXGIDevice2* dxgi = nullptr;
-            HANDLE evento = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            if (evento && SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice2), (void**)&dxgi))) {
-                if (SUCCEEDED(dxgi->EnqueueSetEvent(evento))) WaitForSingleObject(evento, 1000);
-                dxgi->Release();
-            }
-            if (evento) CloseHandle(evento);
-        } else if (registro) {
-            scrivi("centro agganciato: recupero del primo frame DXGI non disponibile");
-        }
-        if (sorgente) sorgente->Release();
-        if (destinazione) destinazione->Release();
-
-        return scP->Present(1, 0);
-    }
-
     // Disegna un fotogramma per l'istante t; vsync = attende il vblank (se nessun altro lo fa)
     void disegna(double t, bool vsync) {
         if (!attivo || nascostoSchermoIntero || perso) return;
@@ -703,12 +664,8 @@ public:
                 usa(s);
                 if (pannelloTipo == P_NESSUNO || !(pDirty || pAnimazione)) continue;
                 if (renderPannello()) {
-                    const bool primoFrameAgganciato = slotCorrente == 0 && centroDalDock && centroPrimoPresent;
-                    controllaGpu(presentaPannello(vsync && !lnc && s == ultima ? 1 : 0));
-                    if (slotCorrente == 0 && centroDalDock) {
-                        controllaGpu(dcomp->Commit());
-                        if (primoFrameAgganciato) controllaGpu(dcomp->WaitForCommitCompletion());
-                    }
+                    controllaGpu(scP->Present(vsync && !lnc && s == ultima ? 1 : 0, 0));
+                    if (slotCorrente == 0 && centroDalDock) controllaGpu(dcomp->Commit());
                 }
             }
         }
@@ -1069,7 +1026,6 @@ public:
             const bool unito = si && vetro && !IsRectEmpty(&baseVetroCentro);
             if (unito != centroDalDock) {
                 centroDalDock = unito;
-                centroPrimoPresent = unito;  // il primo frame del contenuto agganciato richiede il recupero DXGI
                 if (!unito) {
                     aperturaVetroCentro = 0;
                     applicaVetroCentro();
@@ -1633,7 +1589,7 @@ private:
     RECT baseVetroCentro{}, metaVetroCentro{};
     UINT larghezzaSuperficieCentro = 0;
     double aperturaVetroCentro = 0;
-    bool centroDalDock = false, centroPrimoPresent = false, launcherDalDock = false;
+    bool centroDalDock = false, launcherDalDock = false;
     // La superficie composta segue il dock e si allarga fino al pannello quando il centro si apre.
     void applicaVetroCentro() {
         if (IsRectEmpty(&baseVetroCentro)) return;
@@ -4094,6 +4050,18 @@ private:
         vetroDaRiposizionare = false;
         SetWindowPos(icone, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         for (HWND v : {vetro, vetroStato}) SetWindowPos(v, icone, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+        // Reassert the attached Control Center above the dock after glass maintenance.
+        // aggiornaVetroSchermo/posizionaVetri reorder the dock HWNDs; without this, the
+        // dock window can cover the panel until WM_MOUSEMOVE redraws and raises it again.
+        const int slot = slotCorrente;
+        usa(0);
+        if (centroDalDock && pannello && pannelloTipo != P_NESSUNO &&
+            davanti && IsWindowVisible(pannello)) {
+            SetWindowPos(pannello, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+        usa(slot);
     }
 
     // ---- launcher: tutte le app, con la ricerca (tasto Win o icona "App" del dock) ----
