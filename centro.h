@@ -419,6 +419,12 @@ inline auto Motore::posizionaPannello(double k) -> void {
     if (slotCorrente == 0 && vetroCentroComposto && vetroPannello == vetroCentroSeparato) {
         SetWindowPos(vetroCentroSeparato, nullptr, bx, by, bw, bh,
                      SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
+        const D2D1_COLOR_F tinta = !coloreAuto ? coloreFondo :
+            temaScuro() ? D2D1::ColorF(.12f, .12f, .14f) : D2D1::ColorF(1, 1, 1);
+        // Use the same Composition tint veil as the dock-attached Control Center.
+        // Painting this tint into the panel swapchain produces a different blend over the separate backdrop.
+        sfondoCentro.tintaCentro(true, tinta, opacita / 100.0f,
+                                 bw, bh);
         sfondoCentro.opacita((float)std::clamp(alfa, 0.0, 1.0));
     } else {
         SetWindowPos(vetroPannello, nullptr, bx, by, bw, bh, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
@@ -474,13 +480,16 @@ inline auto Motore::renderPannello() -> bool {
     const float hv = (float)phVis;
     if (!centroDalDock) {
         const D2D1_RECT_F fondo = {0.5f, 0.5f, PW - 0.5f, hv - 0.5f};
-        const D2D1_COLOR_F tinta = !coloreAuto ? coloreFondo :
-            scuro ? D2D1::ColorF(.12f, .12f, .14f) : D2D1::ColorF(1, 1, 1);
-        // Anche il pannello separato usa esattamente la superficie del Dock, sia con il backdrop
-        // Composition sia col vetro Acrylic di fallback. Cosi' le tessere mantengono lo stesso
-        // riempimento visivo in entrambe le modalita' senza modificarne l'opacita'.
-        vetrodock::disegnaSuperficie(dc, pennello, fondo, RAGGIO, dpi, tinta,
-                                     opacita / 100.0f, luceBordo / 100.0f);
+        // With Composition, the separate backdrop window already receives the same tint veil
+        // as the dock-attached surface. Only draw the D2D surface for the Acrylic fallback.
+        const bool vetroCompostoSeparato =
+            slotCorrente == 0 && vetroCentroComposto && vetroPannello == vetroCentroSeparato;
+        if (!vetroCompostoSeparato) {
+            const D2D1_COLOR_F tinta = !coloreAuto ? coloreFondo :
+                scuro ? D2D1::ColorF(.12f, .12f, .14f) : D2D1::ColorF(1, 1, 1);
+            vetrodock::disegnaSuperficie(dc, pennello, fondo, RAGGIO, dpi, tinta,
+                                         opacita / 100.0f, luceBordo / 100.0f);
+        }
     }
     elementi.clear();
     dc->PushAxisAlignedClip({0, 0, PW, hv}, D2D1_ANTIALIAS_MODE_ALIASED);
