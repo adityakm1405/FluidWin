@@ -327,6 +327,7 @@ inline auto Motore::nascondiPannello() -> void {
         aperturaVetroCentro = 0;
         applicaVetroCentro();
     }
+    aggiornaRegionePannelloCentro();   // detach the mask before hiding the panel
     if (pannello) ShowWindow(pannello, SW_HIDE);
     if (vetroPannello) ShowWindow(vetroPannello, SW_HIDE);
     if (pannelloTipo != P_NESSUNO) { pannelloChiuso = pannelloTipo; pChiusoT = adesso(); }
@@ -379,12 +380,18 @@ inline auto Motore::allineaPannelloAlDock() -> void {
 inline auto Motore::posizionaPannello(double k) -> void {
     if (slotCorrente == 0 && centroDalDock) {
         allineaPannelloAlDock();
-        const RECT& r = rettPannello;
-        metaVetroCentro = r;
+        const RECT r = rettPannello;
         aperturaVetroCentro = k;
-        applicaVetroCentro();
         SetWindowPos(pannello, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
                      SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+
+        // Read back the actual panel bounds after positioning. This keeps the join line
+        // on the precise Control Center top/bottom edge throughout its height animation.
+        RECT effettivo{};
+        metaVetroCentro = GetWindowRect(pannello, &effettivo) ? effettivo : r;
+        applicaVetroCentro();
+        aggiornaRegionePannelloCentro();
+
         const float u = float(std::clamp(k, 0.0, 1.0));
         effettoP->SetOpacity(u * u * (3 - 2 * u) * pOpContenuto);
         visualP->SetTransform(D2D1::Matrix3x2F::Identity());
@@ -394,6 +401,7 @@ inline auto Motore::posizionaPannello(double k) -> void {
         dcomp->Commit();
         return;
     }
+    aggiornaRegionePannelloCentro();
     visualP->SetClip(static_cast<IDCompositionClip*>(nullptr));
     const RECT& r = rettPannello;
     const float pw = (float)(r.right - r.left), ph = (float)(r.bottom - r.top);

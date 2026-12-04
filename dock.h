@@ -1604,6 +1604,60 @@ private:
     RECT ultimaPienaFormaCentro{}, ultimaFinestraFormaCentro{};
     LONG ultimoRaggioFormaCentro = -1;
     int ultimoLatoFormaCentro = -1;
+    bool regionePannelloCentroApplicata = false;
+    LONG ultimaLarghezzaPannelloCentro = -1, ultimaAltezzaPannelloCentro = -1;
+    LONG ultimoRaggioPannelloCentro = -1;
+    int ultimoLatoPannelloCentro = -1;
+
+    // Clip the Control Center content window to its exposed rounded edge.
+    // The edge touching the Dock stays square so the two surfaces meet cleanly.
+    void aggiornaRegionePannelloCentro() {
+        if (!pannello) return;
+        const bool attiva = centroDalDock && verticale() && (lato == 2 || lato == 3) &&
+                            pannelloTipo != P_NESSUNO;
+        if (!attiva) {
+            if (regionePannelloCentroApplicata) SetWindowRgn(pannello, nullptr, FALSE);
+            regionePannelloCentroApplicata = false;
+            ultimaLarghezzaPannelloCentro = ultimaAltezzaPannelloCentro = -1;
+            ultimoRaggioPannelloCentro = -1;
+            ultimoLatoPannelloCentro = -1;
+            return;
+        }
+
+        RECT r{};
+        if (!GetWindowRect(pannello, &r)) return;
+        const LONG w = r.right - r.left, h = r.bottom - r.top;
+        if (w < 2 || h < 2) return;
+        const LONG radius = std::clamp((LONG)std::lround(RAGGIO), 0L, std::min(w,h) / 2);
+        if (regionePannelloCentroApplicata &&
+            w == ultimaLarghezzaPannelloCentro && h == ultimaAltezzaPannelloCentro &&
+            radius == ultimoRaggioPannelloCentro && lato == ultimoLatoPannelloCentro) return;
+
+        HRGN forma = radius > 0
+            ? CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2)
+            : CreateRectRgn(0, 0, w + 1, h + 1);
+        if (!forma) return;
+
+        HRGN bordoInternoSquadrato = lato == 2
+            ? CreateRectRgn(0, 0, radius + 1, h + 1)
+            : CreateRectRgn(w - radius, 0, w + 1, h + 1);
+        if (!bordoInternoSquadrato || CombineRgn(forma, forma, bordoInternoSquadrato, RGN_OR) == ERROR) {
+            if (bordoInternoSquadrato) DeleteObject(bordoInternoSquadrato);
+            DeleteObject(forma);
+            return;
+        }
+        DeleteObject(bordoInternoSquadrato);
+
+        if (!SetWindowRgn(pannello, forma, FALSE)) {
+            DeleteObject(forma);
+            return;
+        }
+        regionePannelloCentroApplicata = true;
+        ultimaLarghezzaPannelloCentro = w;
+        ultimaAltezzaPannelloCentro = h;
+        ultimoRaggioPannelloCentro = radius;
+        ultimoLatoPannelloCentro = lato;
+    }
 
     HRGN creaRegioneUnioneCentro(const RECT& dock, const RECT& pannello, const RECT& pieno) const {
         const bool dockSinistra = lato == 2;
@@ -4214,11 +4268,8 @@ private:
             }
             return;
         }
-        const bool formaRichiesta = h == vetro && formaCentroDockAttiva &&
-                                      centroDalDock && verticale() && (lato == 2 || lato == 3);
         if (h == vetro && vetroComposto &&
-            !sfondoDock.imposta((float)sfocatura, saturazione / 100.0f, dpi,
-                                formaRichiesta ? 0.0f : RAGGIO,
+            !sfondoDock.imposta((float)sfocatura, saturazione / 100.0f, dpi, RAGGIO,
                                pieno.right - pieno.left, pieno.bottom - pieno.top,
                                pieno.left - nuovo.left, pieno.top - nuovo.top)) {
             scrivi("vetro del dock: aggiornamento composizione fallito, uso acrilico di Windows");
@@ -4250,15 +4301,7 @@ private:
             if (rimetti) RemovePropW(h, VETRO_FUORI);
             vetroDaRiposizionare = true;
         }
-        if (h == vetro) {
-            const bool formaRegionale = aggiornaRegioneVetroCentro(h, pieno, nuovo);
-            if (vetroComposto && formaRichiesta != formaRegionale) {
-                sfondoDock.imposta((float)sfocatura, saturazione / 100.0f, dpi,
-                                   formaRegionale ? 0.0f : RAGGIO,
-                                   pieno.right - pieno.left, pieno.bottom - pieno.top,
-                                   pieno.left - nuovo.left, pieno.top - nuovo.top);
-            }
-        }
+        if (h == vetro) aggiornaRegioneVetroCentro(h, pieno, nuovo);
     }
 
     void posizionaVetri() {
