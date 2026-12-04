@@ -172,10 +172,13 @@ inline auto Motore::altezzaVista(int tipo) const -> float {
     else if (tipo == P_APPUNTI) h = altezzaAppunti() + testa;
     else if (tipo == P_WIFI) h = altezzaWifi() + testa;
     else h = altezzaControllo();
-    // Il centro di controllo agganciato al dock laterale mantiene la propria altezza di contenuto.
-    // Non usare l'altezza del vetro del dock: cambia con l'ingrandimento hover e lascia spazio vuoto
-    // sopra o sotto le opzioni mentre il puntatore entra/esce dal dock.
-    return std::min(h, altezzaMassimaP());
+    // Il centro di controllo agganciato a un dock laterale resta leggermente piu' basso:
+    // il bordo inferiore rimane ancorato al dock, quindi gli 8 px vengono tolti solo dall'alto.
+    // Non usare l'altezza del vetro del dock: cambia con l'ingrandimento hover.
+    const float altezza = std::min(h, altezzaMassimaP());
+    return tipo == P_CONTROLLO && centroDalDock && verticale()
+        ? std::max(1.0f, altezza - std::round(8.0f * dpi))
+        : altezza;
 }
 
 // Passa a un'altra vista dentro la stessa finestra. origine: il punto da cui nasce (quello toccato), in coordinate
