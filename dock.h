@@ -663,7 +663,14 @@ public:
             for (int s : {0, 1}) {
                 usa(s);
                 if (pannelloTipo == P_NESSUNO || !(pDirty || pAnimazione)) continue;
-                if (renderPannello()) controllaGpu(scP->Present(vsync && !lnc && s == ultima ? 1 : 0, 0));
+                if (renderPannello()) {
+                    // In Dock-attached mode the panel visual is resized/repositioned by the Dock's
+                    // Composition tree. Commit once more AFTER Present so the first panel buffer is
+                    // latched immediately; otherwise the content can remain blank until WM_MOUSEMOVE
+                    // causes another redraw and Composition commit.
+                    controllaGpu(scP->Present(vsync && !lnc && s == ultima ? 1 : 0, 0));
+                    if (slotCorrente == 0 && centroDalDock) controllaGpu(dcomp->Commit());
+                }
             }
         }
         if (lnc && renderLauncher()) controllaGpu(scL->Present(vsync ? 1 : 0, 0));
