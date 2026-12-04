@@ -51,6 +51,7 @@ struct Valori {
     int dockDistanza = 6;         // distanza fra le icone del dock, px a 100% (DISTANZA_MIN..DISTANZA_MAX)
     int dockMargine = 8;          // distanza fra dock e bordo dello schermo, px
     int dockIngrandimentoHover = 100; // intensita' della lente (0 = spento)
+    bool dockHoverScaling = true;      // abilita la risposta di ingrandimento al passaggio del mouse
     int dockSeparatoreAltezza = 70, dockSeparatoreOpacita = 22, dockSeparatoreSpessore = 1;
     DWORD colorePulsantiMedia = 0, coloreVisualizzatore = 0, coloreVisualizzatoreFine = 0;
     bool visualizzatoreGradiente = false;
@@ -182,6 +183,7 @@ inline void carica() {
     v.dockDistanza = std::clamp((int)leggiDword(L"DockDistanza", 6), DISTANZA_MIN, DISTANZA_MAX);
     v.dockMargine = std::clamp((int)leggiDword(L"DockMargine", 8), MARGINE_MIN, MARGINE_MAX);
     v.dockIngrandimentoHover = std::clamp((int)leggiDword(L"DockIngrandimentoHover", 100), 0, 150);
+    v.dockHoverScaling = leggiDword(L"DockHoverScaling", 1) != 0;
     v.dockSeparatoreAltezza = std::clamp((int)leggiDword(L"DockSeparatoreAltezza", 70), 20, 100);
     v.dockSeparatoreOpacita = std::clamp((int)leggiDword(L"DockSeparatoreOpacita", 22), 0, 100);
     v.dockSeparatoreSpessore = std::clamp((int)leggiDword(L"DockSeparatoreSpessore", 1), 1, 4);
@@ -258,6 +260,7 @@ inline void salva() {
     scriviDword(L"DockLogoStart", (DWORD)v.dockLogoStart); scriviDword(L"DockDistanza", (DWORD)v.dockDistanza);
     scriviDword(L"DockMargine", (DWORD)v.dockMargine);
     scriviDword(L"DockIngrandimentoHover", (DWORD)v.dockIngrandimentoHover);
+    scriviDword(L"DockHoverScaling", v.dockHoverScaling ? 1 : 0);
     scriviDword(L"DockSeparatoreAltezza", (DWORD)v.dockSeparatoreAltezza);
     scriviDword(L"DockSeparatoreOpacita", (DWORD)v.dockSeparatoreOpacita);
     scriviDword(L"DockSeparatoreSpessore", (DWORD)v.dockSeparatoreSpessore);
@@ -555,6 +558,8 @@ private:
          L"Mouse on the bottom edge of another screen. Off: main only", &Valori::dockSchermi, S_DOCK},
         {L"Anteprime delle finestre", L"Window previews",
          L"Mouse fermo su un'icona: le sue finestre dal vivo", L"Hover an icon: its windows, live", &Valori::dockAnteprime, S_DOCK},
+        {L"Ingrandimento al passaggio", L"Hover scaling",
+         L"Spento: icone e dock restano alle dimensioni normali", L"Off: icons and dock stay at their normal size", &Valori::dockHoverScaling, S_DOCK},
         {L"Centro di controllo collegato al dock", L"Control Center attached to Dock",
          L"Si espande dal vetro del dock; spento: pannello separato con uno spazio",
          L"Expands from the Dock glass; off: a separate panel with a gap", &Valori::dockCentroUnito, S_DOCK_ASPETTO},

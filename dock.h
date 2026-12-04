@@ -945,6 +945,12 @@ public:
         controllaFinestre(true);
         dirty = true;
     }
+    // Impostazione: abilita o disabilita la risposta di ingrandimento al passaggio del mouse.
+    void impostaHoverScaling(bool attiva) {
+        if (attiva == hoverScalingAttivo) return;
+        hoverScalingAttivo = attiva;
+        dirty = true;
+    }
     // Impostazione: ingrandimento al passaggio del mouse. 0% disattiva la lente senza alterare le altre animazioni.
     void impostaIngrandimentoHover(int percento) {
         percento = std::clamp(percento, 0, 150);
@@ -1478,6 +1484,7 @@ private:
     bool appSchermoIntero = false;   // app (non gioco) a schermo intero: dock giu', risale dal bordo (schermoIntero)
     double ultimoAggiornamento = -10, ultimoT = 0, dtFotogramma = 1.0 / 180;
     bool mouseDentro = false, mouseSulDock = false; float mouseX = 0, mouseY = 0;
+    bool hoverScalingAttivo = true; // blocca solo la risposta di ingrandimento, non il rilevamento del mouse per i clic
     double lente = 0, lenteVel = 0;  // 0 = icone normali, 1 = ingrandimento pieno (molla)
     // a scomparsa: con una finestra a schermo intero il dock scende sotto il bordo e riesce col mouse in fondo
     HMONITOR monitor = nullptr;
@@ -2973,8 +2980,9 @@ private:
             movimento = true;
         }
 
-        // molla dell'ingrandimento: solo col mouse sul dock (non sull'isola di stato)
-        const double obiettivo = (mouseDentro && mouseSulDock) ? 1.0 : 0.0, dt = dtFotogramma / 2;
+        // La stessa molla originale, con il solo input hover disattivabile dalle Impostazioni.
+        // Il rilevamento del mouse resta attivo per clic, trascinamento, etichette e anteprime.
+        const double obiettivo = (hoverScalingAttivo && mouseDentro && mouseSulDock) ? 1.0 : 0.0, dt = dtFotogramma / 2;
         const double kMolla = 520, smorz = 2 * std::sqrt(kMolla) * 0.95;
         for (int i = 0; i < 2; i++) { const double acc = kMolla * (obiettivo - lente) - smorz * lenteVel; lenteVel += acc * dt; lente += lenteVel * dt; }
         if (std::abs(obiettivo - lente) < 0.001 && std::abs(lenteVel) < 0.01) { lente = obiettivo; lenteVel = 0; }
@@ -3012,7 +3020,7 @@ private:
 
         // tirato dal mouse: il fondo si allunga un poco verso il puntatore e torna con una piccola oscillazione
         double tx = 0, ty = 0;
-        if (mouseDentro && mouseSulDock) {
+        if (hoverScalingAttivo && mouseDentro && mouseSulDock) {
             tx = std::clamp((mouseX - W / 2.0f) / (tot / 2 + PAD), -1.0f, 1.0f) * 7 * dpi;
             ty = 5 * dpi;
         }
