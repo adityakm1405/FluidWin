@@ -56,7 +56,7 @@ inline auto Motore::creaPannello(HINSTANCE inst, bool principale) -> bool {
     RegisterClassW(&wp);
     pannello = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wp.lpszClassName, L"FluidWin",
                                WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, inst, nullptr);
-    vetroPannello = creaVetro(inst);
+    vetroPannello = principale ? creaSfondoCentro(inst) : creaVetro(inst);
     BOOL niente = TRUE; DwmSetWindowAttribute(pannello, DWMWA_TRANSITIONS_FORCEDISABLED, &niente, sizeof(niente));
     // ogni passo puo' fallire: false (niente centro), mai un puntatore nullo usato dopo (audit FW-AUDIT-004)
     IDXGIDevice* dd = nullptr; IDXGIAdapter* ad = nullptr; IDXGIFactory2* fab = nullptr;
@@ -124,7 +124,7 @@ inline auto Motore::apriPannello(int tipo) -> void {
     else if (verticale()) y1 = std::min((int)ic.bottom + (int)PAD, (int)schermo.bottom - 8);
     phDisponibile = verticale() ? std::max(200 * dpi, float(schermo.bottom - schermo.top) - 16 * dpi)
                                 : std::max(200 * dpi, (float)(lato == 1 ? schermo.bottom - y1 : y1 - schermo.top) - 12 * dpi);
-    centroDalDock = tipo == P_CONTROLLO && vetro && !IsRectEmpty(&baseVetroCentro);
+    centroDalDock = tipo == P_CONTROLLO && centroUnito && vetro && !IsRectEmpty(&baseVetroCentro);
     preparaVista(tipo);
     PH = altezzaVista(tipo);
     phVis = PH; phVel = 0; tVista = -1; vistaPrima = P_NESSUNO; pRipreso = false; pFuocoAvuto = false;
@@ -408,9 +408,23 @@ inline auto Motore::posizionaPannello(double k) -> void {
     SetWindowPos(pannello, nullptr, x, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOZORDER);
     visualP->SetTransform(m);
     const D2D1_POINT_2F a = m.TransformPoint({0, 0}), b = m.TransformPoint({pw, ph});
-    SetWindowPos(vetroPannello, nullptr, x + (int)std::lround(a.x), r.top + (int)std::lround(a.y),
-                 std::max(1, (int)std::lround(b.x - a.x)), std::max(1, (int)std::lround(b.y - a.y)), SWP_NOACTIVATE | SWP_NOZORDER);
-    SetLayeredWindowAttributes(vetroPannello, 0, (BYTE)std::lround(std::clamp(alfa, 0.0, 1.0) * 255), LWA_ALPHA);
+    const int bx = x + (int)std::lround(a.x), by = r.top + (int)std::lround(a.y);
+    const int bw = std::max(1, (int)std::lround(b.x - a.x));
+    const int bh = std::max(1, (int)std::lround(b.y - a.y));
+    if (slotCorrente == 0 && vetroCentroComposto && vetroPannello == vetroCentroSeparato) {
+        if (!sfondoCentro.imposta((float)sfocatura, saturazione / 100.0f, dpi, RAGGIO, bw, bh)) {
+            scrivi("vetro del centro: aggiornamento composizione fallito, uso acrilico di Windows");
+            ripiegaVetroCentro();
+        }
+    }
+    if (slotCorrente == 0 && vetroCentroComposto && vetroPannello == vetroCentroSeparato) {
+        SetWindowPos(vetroCentroSeparato, nullptr, bx, by, bw, bh,
+                     SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
+        sfondoCentro.opacita((float)std::clamp(alfa, 0.0, 1.0));
+    } else {
+        SetWindowPos(vetroPannello, nullptr, bx, by, bw, bh, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
+        SetLayeredWindowAttributes(vetroPannello, 0, (BYTE)std::lround(std::clamp(alfa, 0.0, 1.0) * 255), LWA_ALPHA);
+    }
     effettoP->SetOpacity((float)std::clamp(alfa, 0.0, 1.0) * pOpContenuto);   // (pOpContenuto: vedi cediPannello)
     dcomp->Commit();
 }
@@ -459,8 +473,19 @@ inline auto Motore::renderPannello() -> bool {
     dc->BeginDraw();
     dc->Clear(D2D1::ColorF(0, 0, 0, 0));
     const float hv = (float)phVis;
-    if (!centroDalDock)
-        disegnaFondo({0.5f, 0.5f, PW - 0.5f, hv - 0.5f}, scuro, 1.0f, coloreAuto ? nullptr : &coloreFondo);
+    if (!centroDalDock) {
+        const D2D1_RECT_F fondo = {0.5f, 0.5f, PW - 0.5f, hv - 0.5f};
+        if (slotCorrente == 0 && vetroCentroComposto && vetroPannello == vetroCentroSeparato) {
+            const D2D1_COLOR_F tinta = !coloreAuto ? coloreFondo :
+                scuro ? D2D1::ColorF(.12f, .12f, .14f) : D2D1::ColorF(1, 1, 1);
+            // Il blur/saturazione arrivano dal backdrop Composition; qui si applicano tinta e bordo con gli stessi
+            // valori del dock. Non coprire il vetro con il vecchio fondo opaco del pannello.
+            vetrodock::disegnaSuperficie(dc, pennello, fondo, RAGGIO, dpi, tinta,
+                                         opacita / 100.0f, luceBordo / 100.0f);
+        } else {
+            disegnaFondo(fondo, scuro, 1.0f, coloreAuto ? nullptr : &coloreFondo);
+        }
+    }
     elementi.clear();
     dc->PushAxisAlignedClip({0, 0, PW, hv}, D2D1_ANTIALIAS_MODE_ALIASED);
     if (tVista < 0) disegnaVista(pannelloTipo, PH, scuro, ink, D2D1::Matrix3x2F::Identity());

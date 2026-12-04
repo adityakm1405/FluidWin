@@ -44,6 +44,7 @@ struct Valori {
     bool oraDock = false;         // ora e data in fondo al dock, dopo il centro di controllo
     int dockLato = 0;             // bordo del dock: 0 in basso, 1 in alto, 2 a sinistra, 3 a destra (1.3.0, Fase 3; il notch va in basso col dock in alto)
     bool dockAuto = true;         // dock a scomparsa sotto le finestre ingrandite o che lo coprono
+    bool dockCentroUnito = false; // centro di controllo collegato al vetro del dock; spento = pannello separato
     int dockOpacita = 30;         // tint opacity (8..90%)
     int dockSfocatura = 22, dockSaturazione = 120, dockBordo = 60;
     int dockIcone = 42;           // lato delle icone del dock a riposo, px a 100% (ICONE_MIN..ICONE_MAX); l'altezza segue
@@ -166,6 +167,7 @@ inline void carica() {
     v.notchDimensione = std::clamp((int)leggiDword(L"NotchDimensione", 100), NOTCH_SCALA_MIN, NOTCH_SCALA_MAX);
     v.oraDock = leggiDword(L"OraDock", 0);
     v.dockAuto = leggiDword(L"DockAutoNascosto", 1);
+    v.dockCentroUnito = leggiDword(L"DockCentroUnito", 0) != 0;
     { const DWORD l = leggiDword(L"DockLato", 0); v.dockLato = l <= 3 ? (int)l : 0; }
     const DWORD tintaSalvata = leggiDword(L"DockOpacitaTinta", 0xFFFFFFFF);
     if (tintaSalvata != 0xFFFFFFFF) v.dockOpacita = std::clamp((int)tintaSalvata, 8, 90);
@@ -246,6 +248,7 @@ inline void salva() {
     scriviDword(L"NotchMateriale", (DWORD)v.notchMateriale); scriviDword(L"NotchDimensione", (DWORD)v.notchDimensione);
     scriviDword(L"OraDock", v.oraDock);
     scriviDword(L"DockAutoNascosto", v.dockAuto); scriviDword(L"DockLato", (DWORD)v.dockLato);
+    scriviDword(L"DockCentroUnito", v.dockCentroUnito);
     scriviDword(L"DockOpacitaTinta", (DWORD)v.dockOpacita);
     scriviDword(L"DockSfocatura", (DWORD)v.dockSfocatura);
     scriviDword(L"DockSaturazione", (DWORD)v.dockSaturazione);
@@ -552,6 +555,9 @@ private:
          L"Mouse on the bottom edge of another screen. Off: main only", &Valori::dockSchermi, S_DOCK},
         {L"Anteprime delle finestre", L"Window previews",
          L"Mouse fermo su un'icona: le sue finestre dal vivo", L"Hover an icon: its windows, live", &Valori::dockAnteprime, S_DOCK},
+        {L"Centro di controllo collegato al dock", L"Control Center attached to Dock",
+         L"Si espande dal vetro del dock; spento: pannello separato con uno spazio",
+         L"Expands from the Dock glass; off: a separate panel with a gap", &Valori::dockCentroUnito, S_DOCK_ASPETTO},
         {L"Visualizzatore a gradiente", L"Gradient visualizer",
          L"Interpola il colore fra i due colori scelti", L"Blend between the two selected visualizer colors", &Valori::visualizzatoreGradiente, S_NOTCH},
         {L"Finestre di gelatina", L"Jelly windows",

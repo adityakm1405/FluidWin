@@ -403,6 +403,10 @@ static void tastiWin(WORD vk) {
 class Motore {
 public:
     HWND icone = nullptr, vetro = nullptr, vetroStato = nullptr;
+    HWND vetroCentroSeparato = nullptr;     // vetro Composition indipendente del centro di controllo
+    bool vetroCentroComposto = false;
+    bool centroUnito = false;               // false: pannello separato; true: il dock si espande fino al pannello
+    vetrodock::Sfondo sfondoCentro;
     bool attivo = false;
     long diagMosse = 0, diagFotogrammi = 0;   // diagnostica: movimenti del mouse ricevuti, fotogrammi disegnati
     double diagLente() const { return lente; }
@@ -534,7 +538,8 @@ public:
 
     void chiudi() {
         if(avvisiRisparmio){UnregisterPowerSettingNotification(avvisiRisparmio);avvisiRisparmio=nullptr;}
-        sfondoDock.chiudi();vetroComposto=false;
+        sfondoDock.chiudi(); vetroComposto = false;
+        sfondoCentro.chiudi(); vetroCentroComposto = false; vetroCentroSeparato = nullptr;
         fermaIcone();
         fermaNotifiche();
         if(lFotoProfilo) { lFotoProfilo->Release(); lFotoProfilo=nullptr; }
@@ -1000,14 +1005,34 @@ public:
         // Il tema DWM segue anche la tinta scelta; le superfici hanno lo stesso materiale.
         BOOL s = coloreAuto ? temaScuro() : fondoScuro;
         for (HWND v : {vetro, vetroStato, vetroPannello, altra.vetroPannello, vetroLauncher})
-            if (v) DwmSetWindowAttribute(v, DWMWA_USE_IMMERSIVE_DARK_MODE, &s, sizeof(s));
+            if (v && !(v == vetroCentroSeparato && vetroCentroComposto))
+                DwmSetWindowAttribute(v, DWMWA_USE_IMMERSIVE_DARK_MODE, &s, sizeof(s));
         dirty = pDirty = altra.pDirty = lDirty = true;
     }
     void impostaMateriale(int blur, int op, int sat, int bordo) {
         blur=std::clamp(blur,0,40); op=std::clamp(op,8,90);
         sat=std::clamp(sat,50,200); bordo=std::clamp(bordo,0,100);
-        if(blur==sfocatura&&op==opacita&&sat==saturazione&&bordo==luceBordo)return;
-        sfocatura=blur; opacita=op; saturazione=sat; luceBordo=bordo; dirty=true;
+        if (blur == sfocatura && op == opacita && sat == saturazione && bordo == luceBordo) return;
+        sfocatura = blur; opacita = op; saturazione = sat; luceBordo = bordo;
+        dirty = pDirty = altra.pDirty = lDirty = true;
+    }
+    void impostaCentroDock(bool si) {
+        if (si == centroUnito) return;
+        centroUnito = si;
+        if (pannelloTipo == P_CONTROLLO && slotCorrente == 0 && !pChiusura) {
+            const bool unito = si && vetro && !IsRectEmpty(&baseVetroCentro);
+            if (unito != centroDalDock) {
+                centroDalDock = unito;
+                if (!unito) {
+                    aperturaVetroCentro = 0;
+                    applicaVetroCentro();
+                }
+                posizionaPannello(std::clamp(pK < 0 ? 0.0 : pK, 0.0, 1.0));
+                ShowWindow(vetroPannello, unito ? SW_HIDE : SW_SHOWNOACTIVATE);
+                pDirty = pAnimazione = true;
+            }
+        }
+        dirty = true;
     }
     void impostaColoreTesto(DWORD c) {
         if (c == coloreTestoUI) return;
@@ -1626,6 +1651,41 @@ private:
         if (h) DestroyWindow(h);
         scrivi("vetro del dock: composizione non disponibile, uso acrilico di Windows");
         return creaVetro(inst);
+    }
+
+    HWND creaSfondoCentro(HINSTANCE inst) {
+        HWND h = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
+                                 WS_EX_TOPMOST | WS_EX_TRANSPARENT,
+                                 L"FluidWin.DockVetro", L"", WS_POPUP, 0, 0, 10, 10,
+                                 nullptr, nullptr, inst, nullptr);
+        if (h && sfondoCentro.avvia(h)) {
+            BOOL niente = TRUE; DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &niente, sizeof(niente));
+            int angoli = 1; DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &angoli, sizeof(angoli));
+            vetroCentroSeparato = h;
+            vetroCentroComposto = true;
+            return h;
+        }
+        sfondoCentro.chiudi();
+        if (h) DestroyWindow(h);
+        scrivi("vetro del centro: composizione non disponibile, uso acrilico di Windows");
+        vetroCentroSeparato = creaVetro(inst);
+        vetroCentroComposto = false;
+        return vetroCentroSeparato;
+    }
+
+    // Se un aggiornamento del compositor fallisce dopo l'avvio, torna all'Acrylic di Windows senza lasciare
+    // il pannello trasparente o perdere il suo HWND nella gestione delle schede.
+    void ripiegaVetroCentro() {
+        if (!vetroCentroComposto || !vetroCentroSeparato) return;
+        HWND precedente = vetroCentroSeparato;
+        HWND fallback = creaVetro(GetModuleHandleW(nullptr));
+        if (!fallback) return;
+        if (vetroPannello == precedente) vetroPannello = fallback;
+        if (altra.vetroPannello == precedente) altra.vetroPannello = fallback;
+        vetroCentroSeparato = fallback;
+        sfondoCentro.chiudi();
+        vetroCentroComposto = false;
+        DestroyWindow(precedente);
     }
 
     HWND creaVetro(HINSTANCE inst) {

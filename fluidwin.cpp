@@ -4077,6 +4077,7 @@ static void applicaImpostazioni() {
     if (gDockOk) {
         gDock.impostaAutoNascondi(v.dockAuto);
         gDock.impostaMateriale(v.dockSfocatura, v.dockOpacita, v.dockSaturazione, v.dockBordo);
+        gDock.impostaCentroDock(v.dockCentroUnito);
         gDock.salvaLato = [](int lato) {
             auto& valori = impostazioni::valori();
             valori.dockLato = std::clamp(lato, 0, 3);

@@ -158,6 +158,10 @@ public:
     }
     HRESULT ultimoErrore() const { return ultimo; }
 
+    void opacita(float valore) {
+        if (visual) ultimo = visual->put_Opacity(std::clamp(valore, 0.0f, 1.0f));
+    }
+
     // Dimensioni e offset fisici del dock intero: il client HWND puo' essere
     // tagliato al bordo del monitor durante la scomparsa.
     bool imposta(float blur, float sat, float dpi, float raggio, int w, int h, int x = 0, int y = 0) {
