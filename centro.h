@@ -46,7 +46,7 @@ inline auto Motore::pannelloDaDisegnare() const -> bool {
 
 inline auto Motore::creaPannello(HINSTANCE inst, bool principale) -> bool {
     PWMAX = std::ceil(336 * dpi);
-    PHMAX = std::ceil(verticale() ? std::max(760.0f*dpi, float(schermo.bottom-schermo.top)-16*dpi) : 760.0f*dpi);
+    PHMAX = std::ceil(760.0f * dpi);
     if (principale) {
         const int larghezzaMonitor = schermo.right - schermo.left;
         larghezzaSuperficieCentro = (UINT)std::clamp(larghezzaMonitor, (int)PWMAX, (int)D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
@@ -122,8 +122,9 @@ inline auto Motore::apriPannello(int tipo) -> void {
     int y1 = ic.top - stacco;   // (bordo in basso del pannello; col dock in alto e' quello in alto)
     if (lato == 1) y1 = ic.bottom + stacco;
     else if (verticale()) y1 = std::min((int)ic.bottom + (int)PAD, (int)schermo.bottom - 8);
-    phDisponibile = verticale() ? std::max(200 * dpi, float(schermo.bottom-schermo.top)-16*dpi)
+    phDisponibile = verticale() ? std::max(200 * dpi, float(schermo.bottom - schermo.top) - 16 * dpi)
                                 : std::max(200 * dpi, (float)(lato == 1 ? schermo.bottom - y1 : y1 - schermo.top) - 12 * dpi);
+    centroDalDock = tipo == P_CONTROLLO && vetro && !IsRectEmpty(&baseVetroCentro);
     preparaVista(tipo);
     PH = altezzaVista(tipo);
     phVis = PH; phVel = 0; tVista = -1; vistaPrima = P_NESSUNO; pRipreso = false; pFuocoAvuto = false;
@@ -133,11 +134,15 @@ inline auto Motore::apriPannello(int tipo) -> void {
     int x1 = std::clamp((int)ic.right + (int)std::round(PAD), xMin, xMax);
     if (lato == 2) x1 = ic.right + stacco + (int)PW;
     else if (lato == 3) x1 = ic.left - stacco;
-    if (verticale() && tipo == P_CONTROLLO) y1 = schermo.top + LONG(std::lround(8*dpi)) + (int)PH;
     rettPannello = lato == 1 ? RECT{x1 - (int)PW, y1, x1, y1 + (int)PH} : RECT{x1 - (int)PW, y1 - (int)PH, x1, y1};
+    if (centroDalDock && verticale()) {
+        LONG top = (baseVetroCentro.top + baseVetroCentro.bottom - LONG(PH)) / 2;
+        top = std::clamp(top, schermo.top, std::max(schermo.top, schermo.bottom - LONG(PH)));
+        OffsetRect(&rettPannello, 0, top - rettPannello.top);
+    }
     posDietro = posObj = 0; gira = false; davanti = true; chiudiAlle = -1;
     posizionaPannello(0);
-    ShowWindow(vetroPannello, SW_SHOWNOACTIVATE);
+    ShowWindow(vetroPannello, centroDalDock ? SW_HIDE : SW_SHOWNOACTIVATE);
     ShowWindow(pannello, SW_SHOW);
     if (registro) { char b[120]; snprintf(b, 120, "pannello %d aperto: visibile %d, rett %ld,%ld-%ld,%ld", tipo, (int)IsWindowVisible(pannello), rettPannello.left, rettPannello.top, rettPannello.right, rettPannello.bottom); scrivi(b); }
     // l'altra carta, se e' aperta, va dietro: un po' piu' piccola, se ne vede solo il bordo sinistro
@@ -172,7 +177,12 @@ inline auto Motore::altezzaVista(int tipo) const -> float {
     else if (tipo == P_APPUNTI) h = altezzaAppunti() + testa;
     else if (tipo == P_WIFI) h = altezzaWifi() + testa;
     else h = altezzaControllo();
-    if (tipo == P_CONTROLLO && verticale()) h = phDisponibile;
+    if (tipo == P_CONTROLLO && verticale()) {
+        if (centroDalDock && !IsRectEmpty(&baseVetroCentro)) {
+            const float vetroH = std::min(float(baseVetroCentro.bottom - baseVetroCentro.top), altezzaMassimaP());
+            h = std::max(h, vetroH);
+        } else h = phDisponibile;
+    }
     return std::min(h, altezzaMassimaP());
 }
 
@@ -320,6 +330,11 @@ inline auto Motore::altezzaControllo() const -> float {
 }
 
 inline auto Motore::nascondiPannello() -> void {
+    if (slotCorrente == 0 && centroDalDock) {
+        centroDalDock = false;
+        aperturaVetroCentro = 0;
+        applicaVetroCentro();
+    }
     if (pannello) ShowWindow(pannello, SW_HIDE);
     if (vetroPannello) ShowWindow(vetroPannello, SW_HIDE);
     if (pannelloTipo != P_NESSUNO) { pannelloChiuso = pannelloTipo; pChiusoT = adesso(); }
@@ -334,7 +349,41 @@ inline auto Motore::nascondiPannello() -> void {
 // k = 0..1 (apertura). Il centro di controllo nasce piccolo sopra la sua pillola e cresce (senza piegarsi), le
 // notifiche entrano da destra. Da carta dietro: un po' piu' piccola e spostata a sinistra (se ne vede il bordo);
 // mentre torna davanti gira larga da sinistra. Il vetro copre esattamente il contenuto trasformato.
+inline auto Motore::allineaPannelloAlDock() -> void {
+    if (IsRectEmpty(&baseVetroCentro)) return;
+    const LONG sinistra = std::max(schermo.left, baseVetroCentro.left);
+    const LONG destra = std::min(schermo.right, baseVetroCentro.right);
+    const LONG massimo = std::min(LONG(larghezzaSuperficieCentro), schermo.right - schermo.left);
+    const LONG larghezza = std::min(massimo, std::max(destra - sinistra, LONG(PWMAX)));
+    const LONG x = std::clamp(sinistra + (destra - sinistra - larghezza) / 2,
+                              schermo.left, std::max(schermo.left, schermo.right - larghezza));
+    if (rettPannello.left == x && rettPannello.right == x + larghezza) return;
+    rettPannello.left = metaVetroCentro.left = x;
+    rettPannello.right = metaVetroCentro.right = x + larghezza;
+    PW = float(larghezza);
+    pDirty = true;
+}
+
 inline auto Motore::posizionaPannello(double k) -> void {
+    if (slotCorrente == 0 && centroDalDock) {
+        if (!verticale()) allineaPannelloAlDock();
+        const RECT& r = rettPannello;
+        metaVetroCentro = r;
+        aperturaVetroCentro = k;
+        applicaVetroCentro();
+        SetWindowPos(pannello, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        const float u = float(std::clamp((k - .64) / .36, 0.0, 1.0));
+        effettoP->SetOpacity(u * u * (3 - 2 * u) * pOpContenuto);
+        visualP->SetTransform(D2D1::Matrix3x2F::Identity());
+        visualP->SetClip(D2D1::RectF(float(std::max(0L, rettVetro.left - r.left)),
+                                     float(std::max(0L, rettVetro.top - r.top)),
+                                     float(std::max(0L, rettVetro.right - r.left)),
+                                     float(std::max(0L, rettVetro.bottom - r.top))));
+        dcomp->Commit();
+        return;
+    }
+    visualP->SetClip(static_cast<IDCompositionClip*>(nullptr));
     const RECT& r = rettPannello;
     const float pw = (float)(r.right - r.left), ph = (float)(r.bottom - r.top);
     D2D1::Matrix3x2F m = D2D1::Matrix3x2F::Identity();
@@ -410,7 +459,8 @@ inline auto Motore::renderPannello() -> bool {
     dc->BeginDraw();
     dc->Clear(D2D1::ColorF(0, 0, 0, 0));
     const float hv = (float)phVis;
-    disegnaFondo({0.5f, 0.5f, PW - 0.5f, hv - 0.5f}, scuro, opacita, coloreAuto ? nullptr : &coloreFondo);
+    if (!centroDalDock)
+        disegnaFondo({0.5f, 0.5f, PW - 0.5f, hv - 0.5f}, scuro, 1.0f, coloreAuto ? nullptr : &coloreFondo);
     elementi.clear();
     dc->PushAxisAlignedClip({0, 0, PW, hv}, D2D1_ANTIALIAS_MODE_ALIASED);
     if (tVista < 0) disegnaVista(pannelloTipo, PH, scuro, ink, D2D1::Matrix3x2F::Identity());
