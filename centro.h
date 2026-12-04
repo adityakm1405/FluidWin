@@ -136,7 +136,10 @@ inline auto Motore::apriPannello(int tipo) -> void {
     else if (lato == 3) x1 = ic.left - stacco;
     rettPannello = lato == 1 ? RECT{x1 - (int)PW, y1, x1, y1 + (int)PH} : RECT{x1 - (int)PW, y1 - (int)PH, x1, y1};
     if (centroDalDock && verticale()) {
-        LONG top = (baseVetroCentro.top + baseVetroCentro.bottom - LONG(PH)) / 2;
+        // Il dock si allarga attorno al puntatore, ma il pannello resta ancorato al centro
+        // dello schermo. In questo modo il vetro animato non trascina le opzioni verticalmente.
+        const LONG centroSchermo = (schermo.top + schermo.bottom) / 2;
+        LONG top = centroSchermo - LONG(PH / 2);
         top = std::clamp(top, schermo.top, std::max(schermo.top, schermo.bottom - LONG(PH)));
         OffsetRect(&rettPannello, 0, top - rettPannello.top);
     }
@@ -177,10 +180,9 @@ inline auto Motore::altezzaVista(int tipo) const -> float {
     else if (tipo == P_APPUNTI) h = altezzaAppunti() + testa;
     else if (tipo == P_WIFI) h = altezzaWifi() + testa;
     else h = altezzaControllo();
-    if (tipo == P_CONTROLLO && verticale() && centroDalDock && !IsRectEmpty(&baseVetroCentro)) {
-        const float vetroH = std::min(float(baseVetroCentro.bottom - baseVetroCentro.top), altezzaMassimaP());
-        h = std::max(h, vetroH);
-    }
+    // Il centro di controllo agganciato al dock laterale mantiene la propria altezza di contenuto.
+    // Non usare l'altezza del vetro del dock: cambia con l'ingrandimento hover e lascia spazio vuoto
+    // sopra o sotto le opzioni mentre il puntatore entra/esce dal dock.
     return std::min(h, altezzaMassimaP());
 }
 
