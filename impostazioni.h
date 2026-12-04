@@ -50,7 +50,6 @@ struct Valori {
     int dockIcone = 42;           // lato delle icone del dock a riposo, px a 100% (ICONE_MIN..ICONE_MAX); l'altezza segue
     int dockDistanza = 6;         // distanza fra le icone del dock, px a 100% (DISTANZA_MIN..DISTANZA_MAX)
     int dockMargine = 8;          // distanza fra dock e bordo dello schermo, px
-    int dockIngrandimentoHover = 100; // intensita' della lente (0 = spento)
     bool dockHoverScaling = true;      // abilita la risposta di ingrandimento al passaggio del mouse
     int dockSeparatoreAltezza = 70, dockSeparatoreOpacita = 22, dockSeparatoreSpessore = 1;
     DWORD colorePulsantiMedia = 0, coloreVisualizzatore = 0, coloreVisualizzatoreFine = 0;
@@ -182,7 +181,6 @@ inline void carica() {
     v.dockIcone = std::clamp((int)leggiDword(L"DockIcone", 42), ICONE_MIN, ICONE_MAX);
     v.dockDistanza = std::clamp((int)leggiDword(L"DockDistanza", 6), DISTANZA_MIN, DISTANZA_MAX);
     v.dockMargine = std::clamp((int)leggiDword(L"DockMargine", 8), MARGINE_MIN, MARGINE_MAX);
-    v.dockIngrandimentoHover = std::clamp((int)leggiDword(L"DockIngrandimentoHover", 100), 0, 150);
     v.dockHoverScaling = leggiDword(L"DockHoverScaling", 1) != 0;
     v.dockSeparatoreAltezza = std::clamp((int)leggiDword(L"DockSeparatoreAltezza", 70), 20, 100);
     v.dockSeparatoreOpacita = std::clamp((int)leggiDword(L"DockSeparatoreOpacita", 22), 0, 100);
@@ -259,7 +257,6 @@ inline void salva() {
     scriviDword(L"DockTestoColore", v.dockTestoColore);
     scriviDword(L"DockLogoStart", (DWORD)v.dockLogoStart); scriviDword(L"DockDistanza", (DWORD)v.dockDistanza);
     scriviDword(L"DockMargine", (DWORD)v.dockMargine);
-    scriviDword(L"DockIngrandimentoHover", (DWORD)v.dockIngrandimentoHover);
     scriviDword(L"DockHoverScaling", v.dockHoverScaling ? 1 : 0);
     scriviDword(L"DockSeparatoreAltezza", (DWORD)v.dockSeparatoreAltezza);
     scriviDword(L"DockSeparatoreOpacita", (DWORD)v.dockSeparatoreOpacita);
@@ -636,8 +633,6 @@ private:
          L" px", &Valori::dockDistanza, DISTANZA_MIN, DISTANZA_MAX, DISTANZA_PASSO, S_DOCK},
         {L"Margine dal bordo", L"Edge margin", L"Distanza fra dock e bordo dello schermo", L"Space between dock and screen edge",
          L" px", &Valori::dockMargine, MARGINE_MIN, MARGINE_MAX, MARGINE_PASSO, S_DOCK},
-        {L"Ingrandimento al passaggio", L"Hover magnification", L"0% disattiva la lente; 100% e' il valore standard", L"0% disables zoom; 100% is the standard amount",
-         L" %", &Valori::dockIngrandimentoHover, 0, 150, 5, S_DOCK},
         {L"Altezza separatori", L"Separator height", L"Altezza delle linee fra i gruppi di icone", L"Height of the lines between icon groups",
          L" %", &Valori::dockSeparatoreAltezza, 20, 100, 5, S_DOCK_ASPETTO},
         {L"Visibilita' separatori", L"Separator visibility", L"Opacita' delle linee fra i gruppi di icone", L"Opacity of the lines between icon groups",

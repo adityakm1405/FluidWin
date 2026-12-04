@@ -4087,7 +4087,6 @@ static void applicaImpostazioni() {
         gDock.impostaAltriSchermi(v.dockSchermi);
         gDock.impostaAnteprime(v.dockAnteprime);
         gDock.impostaLatoIcone(v.dockIcone);
-        gDock.impostaIngrandimentoHover(v.dockIngrandimentoHover);
         gDock.impostaHoverScaling(v.dockHoverScaling);
         gDock.impostaSeparatoriDock(v.dockSeparatoreAltezza, v.dockSeparatoreOpacita, v.dockSeparatoreSpessore);
         gDock.impostaDistanzaIcone(v.dockDistanza);
