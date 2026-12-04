@@ -27,6 +27,8 @@
 #include "raggio.h"
 #include "sistema.h"
 #include "vetro.h"
+#include "vetro_dock.h"
+#include "superficie_dock.h"
 #include "gpu.h"
 #include "pool.h"
 #include "altrui.h"
@@ -58,6 +60,7 @@
 #include <memory>
 #include <tlhelp32.h>
 #include <wincodec.h>
+#include <wrl/client.h>
 #include <knownfolders.h>
 #include <powrprof.h>
 #include "notifiche.h"
@@ -317,6 +320,30 @@ static std::wstring aumidFinestra(HWND h) {
     return r;
 }
 
+// AppUserModelID del processo ospitato da ApplicationFrameHost (finestre UWP)
+static std::wstring aumidAppFrame(HWND h) {
+    struct Ctx { DWORD pid; std::wstring id; } ctx{};
+    GetWindowThreadProcessId(h, &ctx.pid);
+    EnumChildWindows(h, [](HWND c, LPARAM l) -> BOOL {
+        auto* q = (Ctx*)l;
+        DWORD p = 0; GetWindowThreadProcessId(c, &p);
+        if (!p || p == q->pid) return TRUE;
+        HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p);
+        if (!hp) return TRUE;
+        UINT32 n = 0;
+        if (GetApplicationUserModelId(hp, &n, nullptr) == ERROR_INSUFFICIENT_BUFFER && n > 1) {
+            std::wstring s(n, L'\0');
+            if (GetApplicationUserModelId(hp, &n, s.data()) == ERROR_SUCCESS) {
+                s.resize(wcslen(s.c_str()));
+                q->id = std::move(s);
+            }
+        }
+        CloseHandle(hp);
+        return q->id.empty() ? TRUE : FALSE;
+    }, (LPARAM)&ctx);
+    return ctx.id;
+}
+
 static std::wstring exeProcesso(HWND h) {
     DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
     HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -354,6 +381,15 @@ static std::wstring nomeExe(const std::wstring& exe) {
     return f;
 }
 
+static std::wstring nomePacchetto(const std::wstring& avvio) {
+    IShellItem* si = nullptr;
+    if (FAILED(SHCreateItemFromParsingName(avvio.c_str(), nullptr, IID_PPV_ARGS(&si))) || !si) return L"";
+    std::wstring r; wchar_t* s = nullptr;
+    if (SUCCEEDED(si->GetDisplayName(SIGDN_NORMALDISPLAY, &s)) && s) { r = s; CoTaskMemFree(s); }
+    si->Release();
+    return r;
+}
+
 // Scorciatoia Win+tasto: apre i pannelli di sistema (widget, impostazioni rapide, notifiche) come le icone della barra
 static void tastiWin(WORD vk) {
     INPUT in[4]{};
@@ -372,6 +408,7 @@ public:
     double diagLente() const { return lente; }
     // riduzione a icona col genio di FluidWin (clic sull'icona dell'app gia' in primo piano); false = non possibile
     bool (*riduci)(HWND) = nullptr;
+    void (*salvaLato)(int) = nullptr;
     // foto per l'animazione di chiusura, prima di chiudere una finestra dal menu del dock (false: niente animazione)
     bool (*preparaChiusura)(HWND) = nullptr;
     // il dock segue il mouse sul bordo in basso degli altri schermi (impostazione; spento resta sul principale). Si
@@ -431,7 +468,7 @@ public:
         // vetri: materiale acrilico di Windows 11 (sfocatura vera), sotto alle icone
         WNDCLASSW wv{}; wv.lpfnWndProc = procVetro; wv.hInstance = inst; wv.lpszClassName = L"FluidWin.DockVetro";
         RegisterClassW(&wv);
-        vetro = creaVetro(inst);
+        vetro = creaSfondoDock(inst);
         vetroStato = creaVetro(inst);
 
         // icone: finestra larga quanto lo schermo, disegnata con Direct2D; la regione limita i clic al dock
@@ -443,10 +480,11 @@ public:
                                 nullptr, nullptr, inst, nullptr);
         BOOL niente = TRUE; DwmSetWindowAttribute(icone, DWMWA_TRANSITIONS_FORCEDISABLED, &niente, sizeof(niente));
         if (!grafica()) return false;
-        if (!creaPannello(inst)) return false;   // scheda 0
+        if (!creaPannello(inst, true)) return false;   // scheda 0
         scambiaScheda(); const bool seconda = creaPannello(inst); scambiaScheda();   // scheda 1 (sta in ltra)
         if (!seconda) return false;
         if (!creaLauncher(inst)) return false;
+        avvisiRisparmio = RegisterPowerSettingNotification(icone, &guidRisparmio, DEVICE_NOTIFY_WINDOW_HANDLE);
         notch.clic = [this] { apriCentro(P_NOTIFICHE); };   // un clic sul notch: le notifiche
         notch.apriMusica = [this](const std::wstring& a) { apriAppMusica(a); };   // un clic sulla musica: la sua app
         notch.crea(inst);
@@ -495,6 +533,8 @@ public:
     }
 
     void chiudi() {
+        if(avvisiRisparmio){UnregisterPowerSettingNotification(avvisiRisparmio);avvisiRisparmio=nullptr;}
+        sfondoDock.chiudi();vetroComposto=false;
         fermaIcone();
         fermaNotifiche();
         if(lFotoProfilo) { lFotoProfilo->Release(); lFotoProfilo=nullptr; }
@@ -524,6 +564,7 @@ public:
     // tolto: resta su quello dov'era se c'e' ancora, altrimenti torna sul principale). Le misure restano quelle dello
     // schermo principale (anche su uno con un'altra scala: cambiarle vorrebbe dire ricreare tutto)
     void cambiaSchermo(HMONITOR verso = nullptr) {
+        if (presaDock) terminaPresa(false);
         if (!verso) {
             const POINT c = {(schermo.left + schermo.right) / 2, (schermo.top + schermo.bottom) / 2};
             verso = MonitorFromPoint(c, MONITOR_DEFAULTTOPRIMARY);
@@ -551,11 +592,15 @@ public:
     // superficie della finestra delle icone a una misura nuova (schermo di un'altra larghezza, icone di un'altra misura)
     void ridimensiona(int w, int h) {
         if (!sc || !dc || w <= 0 || h <= 0) return;
+        const int fw = verticale() ? h + extraLato() : w, fh = verticale() ? w : h;
+        if (ridimensionaSuperficie(fw, fh)) { W = w; H = h; }
+    }
+
+    bool ridimensionaSuperficie(int fw, int fh) {
         dc->SetTarget(nullptr);
         if (bersaglio) { bersaglio->Release(); bersaglio = nullptr; }
-        // (w lunghezza lungo il bordo, h spessore logico: la superficie e' quella della finestra, girata ai lati)
-        const int fw = verticale() ? h + extraLato() : w, fh = verticale() ? w : h;
-        if (SUCCEEDED(sc->ResizeBuffers(0, (UINT)fw, (UINT)fh, DXGI_FORMAT_UNKNOWN, 0))) { W = w; H = h; }
+        const HRESULT resize = sc->ResizeBuffers(0, (UINT)fw, (UINT)fh, DXGI_FORMAT_UNKNOWN, 0);
+        controllaGpu(resize);
         IDXGISurface* sup = nullptr;
         if (SUCCEEDED(sc->GetBuffer(0, __uuidof(IDXGISurface), (void**)&sup))) {
             D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
@@ -564,12 +609,13 @@ public:
         }
         dc->SetTarget(bersaglio);
         if (!bersaglio) perso = true;   // superficie non ricreata: si riparte da capo (riavvio di FluidWin)
+        return SUCCEEDED(resize) && bersaglio;
     }
 
     // Come su macOS: il mouse fermo sul bordo in basso di un altro schermo porta li' il dock. Prima scende sotto il
     // bordo dello schermo dov'e', poi risale su quello nuovo
     void spostaVerso(HMONITOR m) {
-        if (!m || m == monitor || spostamento) return;
+        if (!m || m == monitor || spostamento || presaDock) return;
         spostamento = m;
         chiudiTutte(); if (lAperto) chiudiLauncher();
         if (registro) scrivi("si sposta su un altro schermo");
@@ -586,13 +632,22 @@ public:
     // Disegna un fotogramma per l'istante t; vsync = attende il vblank (se nessun altro lo fa)
     void disegna(double t, bool vsync) {
         if (!attivo || nascostoSchermoIntero || perso) return;
+        if (presaDock) aggiornaPresa();
+        if (fotoRotazione) {
+            if (disegnaRotazione(t)) {
+                controllaGpu(sc->Present(vsync ? 1 : 0, 0));
+                return;
+            }
+        }
         if (appDaAggiornare && t - ultimoAggiornamento > 0.25) aggiornaApp();
         dtFotogramma = std::clamp(t - ultimoT, 1.0 / 240, 1.0 / 30);   // le animazioni non dipendono dalla frequenza
         ultimoT = t;
         // una sola attesa del vblank: sull'ultimo Present del fotogramma
-        const bool p = pannelloDaDisegnare(), lnc = launcherDaDisegnare();
+        bool p = pannelloDaDisegnare();
+        const bool lnc = launcherDaDisegnare();
         if (dirty || inMovimento) {
             render(t); diagFotogrammi++;
+            p = pannelloDaDisegnare();   // la larghezza del dock puo' aver richiesto un nuovo disegno del centro
             controllaGpu(sc->Present(vsync && !p && !lnc ? 1 : 0, 0));
             dirty = false;
         }
@@ -783,6 +838,7 @@ public:
     // (browser con F11, ChatGPT a tutto schermo, video) scende sotto il bordo e risale col mouse in fondo, come sotto una
     // finestra ingrandita (vedi controllaFinestre): prima si toglieva anche li' e il bordo non lo faceva piu' risalire
     void schermoIntero(int tipo) {
+        if (tipo == 2 && presaDock) terminaPresa(false);
         notch.modo(tipo == 0 ? notch::NORMALE : notch::NASCOSTO);   // video, presentazioni e giochi: via
         if ((tipo == 1) != appSchermoIntero) {
             appSchermoIntero = tipo == 1;
@@ -834,7 +890,7 @@ public:
         if (appbarOk) { const bool s = spazioRiservato; spazioRiservato = false; aggiornaAppbar(); spazioRiservato = s; }
         lato = l;
         ridimensiona(lunghezzaBordo(), H);   // (anche con la stessa lunghezza: ai lati la superficie e' girata)
-        posizionaFinestra();
+        if (!muoveDock) posizionaFinestra();
         rettVetro = rettVetroStato = RECT{};
         regioneDock = regioneIsola = regioneEtichetta = RECT{};
         if (spazioRiservato) aggiornaAppbar();
@@ -850,8 +906,7 @@ public:
         dirty = true;
     }
     // impostazioni del dock: a scomparsa (spento: resta su anche sopra le finestre ingrandite, che restano grandi
-    // quanto lo schermo; sotto le app a schermo intero e i giochi si toglie comunque) e opacita' del fondo (0.2..1:
-    // vetro e velo, le icone restano piene)
+    // quanto lo schermo; sotto le app a schermo intero e i giochi si toglie comunque).
     void impostaAutoNascondi(bool si) {
         if (si == autoNascondi) return;
         autoNascondi = si;
@@ -948,23 +1003,11 @@ public:
             if (v) DwmSetWindowAttribute(v, DWMWA_USE_IMMERSIVE_DARK_MODE, &s, sizeof(s));
         dirty = pDirty = altra.pDirty = lDirty = true;
     }
-    void impostaOpacita(float a) {
-        a = std::clamp(a, 0.2f, 1.0f);
-        if (std::fabs(a - opacita) < 0.001f) return;
-        opacita = a;
-        // Il pannello usa opacita' nel velo Direct2D, non nell'alpha DComp animato.
-        for (HWND v : {vetro, vetroStato}) if (v) SetLayeredWindowAttributes(v, 0, (BYTE)std::lround(a * 255), LWA_ALPHA);
-        dirty = pDirty = altra.pDirty = lDirty = true;
-    }
-    void impostaMateriale(int tipo) {
-        // DWMSBT_NONE, MAINWINDOW (Mica), TRANSIENTWINDOW (Desktop Acrylic), TABBEDWINDOW (Mica Alt).
-        if (tipo < 1 || tipo > 7) tipo = 3;
-        if (tipo == materialeVetro) return;
-        materialeVetro = tipo;
-        // DWM/Windows Composition compongono gli effetti; applicati solo al cambio setting, mai nel loop dei frame.
-        for (HWND v : {vetro, vetroStato, vetroPannello, altra.vetroPannello, vetroLauncher})
-            vetro::applicaEffetto(v, materialeVetro);
-        dirty = pDirty = altra.pDirty = lDirty = true;
+    void impostaMateriale(int blur, int op, int sat, int bordo) {
+        blur=std::clamp(blur,0,40); op=std::clamp(op,8,90);
+        sat=std::clamp(sat,50,200); bordo=std::clamp(bordo,0,100);
+        if(blur==sfocatura&&op==opacita&&sat==saturazione&&bordo==luceBordo)return;
+        sfocatura=blur; opacita=op; saturazione=sat; luceBordo=bordo; dirty=true;
     }
     void impostaColoreTesto(DWORD c) {
         if (c == coloreTestoUI) return;
@@ -1309,7 +1352,7 @@ public:
         for (const auto& x : appNascoste) if (x.chiave == c) return;
         appNascoste.push_back({c, nome.empty() ? c : nome});
         salvaNascoste();
-        appDaAggiornare = true; dirty = true;
+        fissateOk = false; appDaAggiornare = true; dirty = true;
         aggiornaApp();
     }
     // (chiave per valore: dal sottomenu arriva appNascoste[k].chiave, e remove_if, spostando gli elementi, cambiava il
@@ -1320,7 +1363,7 @@ public:
                                               [&](const AppNascosta& x) { return x.chiave == chiave; }),
                                appNascoste.end());
         salvaNascoste();
-        appDaAggiornare = true; dirty = true;
+        fissateOk = false; appDaAggiornare = true; dirty = true;
         aggiornaApp();
     }
 
@@ -1417,7 +1460,9 @@ private:
     // "isola": isola e rettStato[ORA] sono il suo posto, cosi' etichetta (data lunga) e clic (notifiche) sono quelli di prima
     bool oraNelDock = false;
     bool autoNascondi = true;         // impostazione: il dock scende sotto le finestre ingrandite o che lo coprono
-    float opacita = 1;                // impostazione: opacita' del fondo del dock (vetro e velo), 0.2..1
+    int sfocatura = 22, opacita = 30, saturazione = 120, luceBordo = 60;
+    vetrodock::Sfondo sfondoDock;
+    bool vetroComposto = false;                // impostazione: opacita' del fondo del dock (vetro e velo), 0.2..1
     int latoIcone = 42;               // impostazione: lato delle icone a riposo, px a 100%
     int distanzaIcone = 6;            // impostazione: distanza fra le icone, px a 100% (GAP)
     static constexpr float INGRANDITE = 66.0f / 42.0f;   // ingrandimento standard al 100%
@@ -1430,7 +1475,6 @@ private:
     D2D1_COLOR_F coloreFondo{};
     int margineBordo = 8;          // distanza fra il dock e il bordo dello schermo, px a 100%
     DWORD coloreTestoUI = 0;          // 0 automatico, 0x01RRGGBB personalizzato
-    int materialeVetro = 3;           // 1 none, 2 Mica, 3 Desktop Acrylic, 4 Mica Alt
     int logoStart = 0;                // 0 Windows, 1 macOS Dock, 2 icona scelta dall'utente
     int stileIconaDownload = 0, stileIconaCestino = 1;
     std::wstring fileIconaStart, fileIconaDownload, fileIconaCestino;
@@ -1514,6 +1558,11 @@ private:
     float presa = 0.5f;              // dove la si e' presa, 0..1 della larghezza dell'icona
     std::vector<std::wstring> ordineFissate;   // collegamenti delle app aggiunte, nell'ordine scelto (vuoto: quello di Windows)
     RECT rettVetro{}, rettVetroStato{}, regioneDock{}, regioneIsola{}, regioneEtichetta{};
+    // Panel glass morphing remains disabled in this selected port; keep neutral state for shared helper paths.
+    bool centroDalDock = false, launcherDalDock = false;
+    RECT baseVetroCentro{}, metaVetroCentro{};
+    UINT larghezzaSuperficieCentro = 0;
+    void applicaVetroCentro() {}
     D2D1_RECT_F rettEtichetta{};
     // etichetta (una sola, per il dock o per l'isola di stato)
     double etichettaAlfa = 0; std::wstring etichettaTesto; float etichettaCx = 0, etichettaTop = 0;
@@ -1555,13 +1604,28 @@ private:
         return scuro;
     }
 
+    HWND creaSfondoDock(HINSTANCE inst) {
+        HWND h = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
+                                 L"FluidWin.DockVetro", L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, inst, nullptr);
+        if (h && sfondoDock.avvia(h)) {
+            BOOL niente = TRUE; DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &niente, sizeof(niente));
+            int angoli = 1; DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &angoli, sizeof(angoli));
+            vetroComposto = true;
+            return h;
+        }
+        sfondoDock.chiudi();
+        if (h) DestroyWindow(h);
+        scrivi("vetro del dock: composizione non disponibile, uso acrilico di Windows");
+        return creaVetro(inst);
+    }
+
     HWND creaVetro(HINSTANCE inst) {
         HWND v = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
                                  L"FluidWin.DockVetro", L"", WS_POPUP | WS_THICKFRAME, 0, 0, 10, 10, nullptr, nullptr, inst, nullptr);
         SetLayeredWindowAttributes(v, 0, 255, LWA_ALPHA);
         MARGINS mg{-1, -1, -1, -1}; DwmExtendFrameIntoClientArea(v, &mg);
         BOOL scuro = temaScuro(); DwmSetWindowAttribute(v, DWMWA_USE_IMMERSIVE_DARK_MODE, &scuro, sizeof(scuro));
-        vetro::applicaEffetto(v, materialeVetro);
+        vetro::applicaEffetto(v, 3); // Keep the default acrylic fallback; Dock material selection is removed.
         raggio::registra(v);   // angoli: quelli dell'impostazione "Angoli" (anche cambiandola dopo)
         BOOL niente = TRUE; DwmSetWindowAttribute(v, DWMWA_TRANSITIONS_FORCEDISABLED, &niente, sizeof(niente));
         return v;
@@ -1592,6 +1656,7 @@ private:
 
         D2D1_FACTORY_OPTIONS fo{};
         if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &fo, (void**)&f2d))) { dd->Release(); return false; }
+        // Custom fork uses its own Control Center tile icon.
         const HRESULT hd2 = f2d->CreateDevice(dd, &d2dev);
         dd->Release();
         if (FAILED(hd2) || FAILED(d2dev->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &dc))) return false;
@@ -1815,7 +1880,7 @@ private:
         return true;
     }
 
-    static std::wstring chiave(const Voce& v) { return v.exe.empty() ? v.avvio : v.exe; }
+    static std::wstring chiave(const Voce& v) { return (v.exe.empty() || v.avvio.rfind(L"shell:", 0) == 0) ? v.avvio : v.exe; }
     // cosa apre il clic: il pacchetto (collegamento dello Store vecchio), l'exe di adesso (Squirrel, versione
     // cancellata) o il collegamento
     static const std::wstring& daAprire(const Voce& v) { return !v.pacchetto.empty() ? v.pacchetto : !v.ripiego.empty() ? v.ripiego : v.avvio; }
@@ -1911,10 +1976,22 @@ private:
             for (auto& c : cand) {
                 Voce v; v.fissata = true;
                 if (c.lnk.empty()) {   // app di pacchetto fissata in Windows: si apre e prende l'icona dalla cartella delle app
-                    v.avvio = L"shell:AppsFolder\\" + c.aumid; v.aumid = c.aumid; v.nome = c.nome.empty() ? c.aumid : c.nome;
+                    v.avvio = L"shell:AppsFolder\\" + c.aumid; v.aumid = c.aumid;
+                    IShellItem* si = nullptr;
+                    if (FAILED(SHCreateItemFromParsingName(v.avvio.c_str(), nullptr, IID_PPV_ARGS(&si))) || !si) {
+                        diagFissate.scartate++; scrivi1("app di pacchetto non installata, scartata", v.avvio); continue;
+                    }
+                    v.nome = c.nome;
+                    if (v.nome.empty()) {
+                        wchar_t* s = nullptr;
+                        if (SUCCEEDED(si->GetDisplayName(SIGDN_NORMALDISPLAY, &s)) && s) { v.nome = s; CoTaskMemFree(s); }
+                    }
+                    si->Release();
+                    if (v.nome.empty()) v.nome = c.aumid;
+                    if (eNascosta(L"", c.aumid)) continue;
                     diagFissate.pacchetto++; scrivi1("app di pacchetto", v.avvio);
                     bool doppia = false;
-                    for (size_t k = 1; k < nuove.size(); k++) if (nuove[k].aumid == v.aumid) { doppia = true; break; }
+                    for (size_t k = 1; k < nuove.size(); k++) if (!nuove[k].aumid.empty() && !_wcsicmp(nuove[k].aumid.c_str(), v.aumid.c_str())) { doppia = true; break; }
                     if (doppia) { diagFissate.doppie++; scrivi1("doppia, scartata", v.avvio); continue; }
                     nuove.push_back(std::move(v));
                     continue;
@@ -1984,7 +2061,7 @@ private:
                 if (!v.aumid.empty())
                     for (size_t k = 1; k < nuove.size(); k++) {
                         const Voce& x = nuove[k];
-                        if (x.aumid != v.aumid) continue;
+                        if (x.aumid.empty() || _wcsicmp(x.aumid.c_str(), v.aumid.c_str()) != 0) continue;
                         if (vuota || morta(x) || (x.exe == v.exe && x.argomenti == v.argomenti)) { doppia = k; break; }
                     }
                 if (doppia) {
@@ -2018,8 +2095,10 @@ private:
             auto ef = exeFinestre.find(h);
             if (ef == exeFinestre.end() || ef->second.first != pid) ef = exeFinestre.insert_or_assign(h, std::make_pair(pid, exeProcesso(h))).first;
             const std::wstring& exe = ef->second.second;
-            const std::wstring id = aumidFinestra(h);
             if (exe.empty()) continue;
+            const bool appFrame = exe.find(L"applicationframehost") != std::wstring::npos;
+            std::wstring id = aumidFinestra(h);
+            if (id.empty() && appFrame) id = aumidAppFrame(h);
             Voce* trovata = nullptr;
             // app nascosta (PR #20): si aggancia solo a un'app aggiunta alla barra (quelle non si nascondono). Prima il
             // filtro veniva dopo la ricerca, e una nascosta che condivide l'exe con un'altra aperta ci finiva dentro,
@@ -2031,20 +2110,26 @@ private:
             if (!id.empty())
                 for (auto& v : nuove) {
                     if (nascosta && !v.fissata) continue;
-                    if (!v.aumid.empty() && id == v.aumid) { trovata = &v; break; }
+                    if (!v.aumid.empty() && !_wcsicmp(id.c_str(), v.aumid.c_str())) { trovata = &v; break; }
                 }
             if (!trovata)
                 for (auto& v : nuove) {
                     if (nascosta && !v.fissata) continue;
+                    if (appFrame && !id.empty() && ((!v.aumid.empty() && _wcsicmp(id.c_str(), v.aumid.c_str()) != 0) || v.avvio.rfind(L"shell:", 0) == 0)) continue;
                     if (stessoExe(v.exe, v.sqPrima, v.sqDopo, exe)) { trovata = &v; break; }
                 }
             if (!trovata && nascosta) { finestreNascoste.push_back(h); continue; }
             if (!trovata) {
                 Voce v; v.exe = exe; v.aumid = id;
-                auto nm = nomiExe.find(exe);   // il nome leggibile si legge dal file una volta sola
-                if (nm == nomiExe.end()) nm = nomiExe.emplace(exe, nomeExe(exe)).first;
+                v.avvio = (appFrame && !id.empty()) ? L"shell:AppsFolder\\" + id : exe;
+                const std::wstring& nk = (appFrame && !id.empty()) ? v.avvio : exe;
+                auto nm = nomiExe.find(nk);   // il nome leggibile si legge dal file una volta sola
+                if (nm == nomiExe.end()) {
+                    std::wstring n = (appFrame && !id.empty()) ? nomePacchetto(v.avvio) : L"";
+                    if (n.empty()) n = nomeExe(exe);
+                    nm = nomiExe.emplace(nk, std::move(n)).first;
+                }
                 v.nome = nm->second;
-                v.avvio = !id.empty() && exe.find(L"applicationframehost") != std::wstring::npos ? L"shell:AppsFolder\\" + id : exe;
                 nuove.push_back(std::move(v));
                 trovata = &nuove.back();
             }
@@ -2068,7 +2153,10 @@ private:
             for (size_t j = 0; j < voci.size(); j++) {
                 Voce& vecchia = voci[j];
                 if (ritrovata[j]) continue;   // anche una voce che si stava restringendo: se l'app si riapre torna a crescere
-                if (vecchia.avvio == v.avvio || (!v.exe.empty() && vecchia.exe == v.exe)) {
+                const bool vShell = v.avvio.rfind(L"shell:", 0) == 0;
+                const bool vecchiaShell = vecchia.avvio.rfind(L"shell:", 0) == 0;
+                const bool stessoAvvio = (vShell && vecchiaShell) ? !_wcsicmp(vecchia.avvio.c_str(), v.avvio.c_str()) : vecchia.avvio == v.avvio;
+                if (stessoAvvio || (!v.exe.empty() && !vShell && !vecchiaShell && vecchia.exe == v.exe)) {
                     v.icona = vecchia.icona; vecchia.icona = nullptr;
                     v.rimbalzoT0 = v.finestre.empty() ? vecchia.rimbalzoT0 : -1;   // l'app si e' aperta: fine del rimbalzo
                     v.sobbalzoT0 = vecchia.sobbalzoT0; v.sobbalzoDopo = vecchia.sobbalzoDopo; v.sobbalzoAmp = vecchia.sobbalzoAmp;
@@ -2261,6 +2349,7 @@ private:
     }
     // angolo in alto a sinistra della finestra delle icone sullo schermo
     POINT origine() const {
+        if (muoveDock) return origineLibera;
         switch (lato) {
             case 1: case 2: return {schermo.left, schermo.top};
             case 3: return {schermo.right - Hf(), schermo.top};
@@ -2326,7 +2415,7 @@ private:
         const bool clic = ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000) != 0;
         const bool nuovo = clic && !clicPrima;
         clicPrima = clic;
-        if (!nuovo || nessunaScheda() || pChiusura || adesso() - pT0 < 0.15) return;
+        if (!nuovo || paginaImpostazioni || nessunaScheda() || pChiusura || adesso() - pT0 < 0.15) return;
         POINT pt; GetCursorPos(&pt);
         RECT rp{}; if (pannello && GetWindowRect(pannello, &rp) && PtInRect(&rp, pt)) return;
         const RECT is = rettIsolaSchermo(); if (PtInRect(&is, pt)) return;   // l'icona del centro: decide il suo clic
@@ -2491,6 +2580,298 @@ private:
     }
 
     // ---- disegno ----
+    bool presaDock = false, muoveDock = false;
+    double presaDa = 0, ondaDa = 0;
+    POINT puntoPresa{}, origineIniziale{}, origineLibera{};
+    int latoPrevisto = 0, latoPresa = 0;
+    float presaDalCentro = 0, presaY = 0, anticipoPresa = 0;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> fotoOndaDock;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> fotoRotazione;
+    Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> sagomaRotazione;
+    D2D1_POINT_2F presaFoto{};
+    D2D1_POINT_2F centroFoto{};
+    D2D1_POINT_2F offsetCentro{}, offsetInizialeCentro{};
+    double inizioRotazione = 0;
+    float daAngolo = 0, adAngolo = 0, angolo = 0;
+    int latoFoto = 0, latoRotazione = 0;
+    bool posaDopoRotazione = false;
+    POINT puntoPosa{};
+    D2D1_RECT_F superficiePresa{}, ultimoContorno{};
+    float ultimoRaggioPresa = -1;
+    std::vector<D2D1_POINT_2F> perimetro;
+    Microsoft::WRL::ComPtr<ID2D1RadialGradientBrush> ondaPresa;
+
+    void rilevaLato(POINT p) {
+        float distanza[] = {float(schermo.bottom - p.y), float(p.y - schermo.top),
+                            float(p.x - schermo.left), float(schermo.right - p.x)};
+        if (latoPresa < 2) {
+            // Il dock orizzontale ingombra più del cursore: anticipa il giro nella direzione del trascinamento.
+            const float dx = float(p.x - puntoPresa.x);
+            distanza[2] -= std::clamp(-dx, 0.f, anticipoPresa);
+            distanza[3] -= std::clamp(dx, 0.f, anticipoPresa);
+        }
+        const int vicino = int(std::min_element(distanza, distanza + 4) - distanza);
+        if (distanza[vicino] + 12 * dpi < distanza[latoPrevisto]) latoPrevisto = vicino;
+    }
+    void terminaPresa(bool posa) {
+        POINT p{};
+        if (posa && !posaDopoRotazione && muoveDock && GetCursorPos(&p)) {
+            rilevaLato(p);
+            preparaRotazione(p);
+            if (fotoRotazione) { puntoPosa = p; posaDopoRotazione = true; return; }
+        }
+        const int finale = posa && muoveDock ? latoPrevisto : latoPresa;
+        if (fotoRotazione) chiudiRotazione();
+        posaDopoRotazione = false;
+        presaDock = muoveDock = false;
+        fotoOndaDock.Reset();
+        if (GetCapture() == icone) ReleaseCapture();
+        if (lato != finale) impostaLato(finale);
+        else posizionaFinestra();
+        if (posa && finale != latoPresa && salvaLato) salvaLato(finale);
+        mouseDentro = mouseSulDock = false; sopra = -1;
+        rivelaFino = adesso() + 1; dirty = true;
+    }
+    void aggiornaPresa() {
+        if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) { terminaPresa(false); return; }
+        if (posaDopoRotazione) return;
+        // (il tasto principale: con i tasti del mouse invertiti, per i mancini, e' quello destro fisico)
+        if (!(GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON) & 0x8000)) { terminaPresa(true); return; }
+        POINT p{}; if (!GetCursorPos(&p)) return;
+        const LONG dx = p.x - puntoPresa.x, dy = p.y - puntoPresa.y;
+        if (!muoveDock) {
+            if (adesso() - presaDa < 0.15 && std::max(std::abs(dx), std::abs(dy)) < 6*dpi) return;
+            muoveDock = true; ondaDa = adesso(); origineLibera = origineIniziale;
+            catturaOndaDock();
+            chiudiTutte(); if (lAperto) chiudiLauncher(); ant.chiudi();
+        }
+        rilevaLato(p);
+        preparaRotazione(p);
+    }
+
+    void preparaRotazione(POINT p) {
+        if (fotoRotazione && latoRotazione == latoPrevisto) return;
+        if (!fotoRotazione) {
+            if (latoPrevisto == lato) return;
+            // I lati paralleli hanno lo stesso orientamento delle icone.
+            if (verticale() == (latoPrevisto >= 2)) {
+                impostaLato(latoPrevisto);
+                mouseX = W * .5f + presaDalCentro;
+                fotoOndaDock.Reset();
+                return;
+            }
+            RECT r{};
+            fotoRotazione = catturaDock(&r);
+            if (fotoRotazione) {
+                const auto dim = fotoRotazione->GetSize();
+                if (FAILED(f2d->CreateRoundedRectangleGeometry({{0,0,dim.width,dim.height},RAGGIO,RAGGIO}, &sagomaRotazione)) ||
+                    !ridimensionaSuperficie(schermo.right-schermo.left,schermo.bottom-schermo.top)) {
+                    fotoRotazione.Reset(); sagomaRotazione.Reset();
+                }
+            }
+            if (!fotoRotazione) {
+                impostaLato(latoPrevisto);
+                mouseX = W * .5f + presaDalCentro;
+                fotoOndaDock.Reset();
+                return;
+            }
+            const auto presa = fis(W * .5f + presaDalCentro, presaY);
+            presaFoto = {origineLibera.x + presa.x - r.left, origineLibera.y + presa.y - r.top};
+            centroFoto = {float(r.right-r.left)*.5f,float(r.bottom-r.top)*.5f};
+            offsetCentro = {centroFoto.x-presaFoto.x,centroFoto.y-presaFoto.y};
+            latoFoto = lato; angolo = 0;
+            SetPropW(vetro,VETRO_FUORI,(HANDLE)1);
+            ShowWindow(vetro,SW_HIDE);
+            // Il ritaglio precedente appartiene alla finestra prima dell'ingrandimento.
+            if (HRGN vuota = CreateRectRgn(0,0,0,0))
+                if (!SetWindowRgn(icone,vuota,FALSE)) DeleteObject(vuota);
+            SetWindowPos(icone, nullptr, schermo.left, schermo.top, schermo.right-schermo.left, schermo.bottom-schermo.top,
+                         SWP_NOACTIVATE|SWP_NOZORDER);
+        }
+        constexpr float orientamento[] = {0,0,90,90};
+        latoRotazione = latoPrevisto;
+        daAngolo = angolo;
+        offsetInizialeCentro = offsetCentro;
+        adAngolo = angolo + std::remainder(orientamento[latoRotazione]-orientamento[latoFoto]-angolo,360.f);
+        inizioRotazione = adesso();
+        puntoRotazione = p;
+    }
+
+    POINT puntoRotazione{};
+
+    void chiudiRotazione() {
+        fotoRotazione.Reset(); sagomaRotazione.Reset();
+        ridimensiona(lunghezzaBordo(), H);
+        rettVetro = regioneDock = regioneIsola = regioneEtichetta = RECT{};
+        dirty = true;
+    }
+
+    bool disegnaRotazione(double t) {
+        const float frazione = std::clamp(float((t-inizioRotazione)/.17),0.f,1.f);
+        if (frazione >= 1) {
+            chiudiRotazione();
+            if (posaDopoRotazione) { terminaPresa(true); return false; }
+            impostaLato(latoRotazione);
+            mouseX = W*.5f + presaDalCentro;
+            fotoOndaDock.Reset();
+            return false;
+        }
+        const float progresso = frazione*frazione*(3-2*frazione);
+        angolo = daAngolo+(adAngolo-daAngolo)*progresso;
+        auto m = D2D1::Matrix3x2F::Translation(-centroFoto.x,-centroFoto.y) * D2D1::Matrix3x2F::Rotation(angolo);
+        D2D1_RECT_F limite{};
+        sagomaRotazione->GetBounds(m,&limite);
+        if (!posaDopoRotazione) GetCursorPos(&puntoRotazione);
+        constexpr float margine = 4;
+        const float scala = std::min({1.f,(schermo.right-schermo.left-2*margine)/(limite.right-limite.left),
+                                         (schermo.bottom-schermo.top-2*margine)/(limite.bottom-limite.top)});
+        if (scala < 1) {
+            m = m * D2D1::Matrix3x2F::Scale(scala,scala);
+            sagomaRotazione->GetBounds(m,&limite);
+        }
+        const auto entra = [](float v,float minimo,float massimo) { return minimo<=massimo ? std::clamp(v,minimo,massimo) : (minimo+massimo)*.5f; };
+        // La distanza dal cursore si riallinea alla presa sul nuovo lato senza spostare il perno dal centro.
+        const float lungo = latoFoto < 2 ? centroFoto.x-presaFoto.x : centroFoto.y-presaFoto.y;
+        const float dx = centroFoto.x-presaFoto.x, dy = centroFoto.y-presaFoto.y;
+        const float attraverso = latoFoto == 0 ? dy : latoFoto == 1 ? -dy : latoFoto == 2 ? -dx : dx;
+        const D2D1_POINT_2F offset[] = {{lungo,attraverso},{lungo,-attraverso},{-attraverso,lungo},{attraverso,lungo}};
+        const auto fine = offset[latoRotazione];
+        offsetCentro = {offsetInizialeCentro.x+(fine.x-offsetInizialeCentro.x)*progresso,
+                        offsetInizialeCentro.y+(fine.y-offsetInizialeCentro.y)*progresso};
+        const float x = entra(puntoRotazione.x-schermo.left+offsetCentro.x,margine-limite.left,schermo.right-schermo.left-margine-limite.right);
+        const float y = entra(puntoRotazione.y-schermo.top+offsetCentro.y,margine-limite.top,schermo.bottom-schermo.top-margine-limite.bottom);
+        const HRGN regione = CreateRectRgn(int(std::floor(x+limite.left)),int(std::floor(y+limite.top)),
+                                         int(std::ceil(x+limite.right)),int(std::ceil(y+limite.bottom)));
+        if (regione && !SetWindowRgn(icone,regione,FALSE)) DeleteObject(regione);
+        dc->BeginDraw();
+        dc->Clear(D2D1::ColorF(0,0,0,0));
+        dc->SetTransform(m * D2D1::Matrix3x2F::Translation(x,y));
+        dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(),sagomaRotazione.Get()),nullptr);
+        dc->DrawBitmap(fotoRotazione.Get(),nullptr,1,D2D1_INTERPOLATION_MODE_LINEAR);
+        dc->PopLayer();
+        dc->SetTransform(D2D1::Matrix3x2F::Identity());
+        controllaGpu(dc->EndDraw());
+        return true;
+    }
+
+    void posizionaPresa(const D2D1_RECT_F& ingombro) {
+        POINT p{}; if (!GetCursorPos(&p)) return;
+        const auto presa = fis(W * 0.5f + presaDalCentro, presaY);
+        POINT o{p.x - LONG(std::lround(presa.x)), p.y - LONG(std::lround(presa.y))};
+        auto limita = [](LONG v, LONG minimo, LONG massimo) {
+            return minimo <= massimo ? std::clamp(v,minimo,massimo) : minimo+(massimo-minimo)/2;
+        };
+        o.x = limita(o.x,schermo.left-LONG(std::floor(ingombro.left)),schermo.right-LONG(std::ceil(ingombro.right)));
+        o.y = limita(o.y,schermo.top-LONG(std::floor(ingombro.top)),schermo.bottom-LONG(std::ceil(ingombro.bottom)));
+        if (o.x != origineLibera.x || o.y != origineLibera.y || IsRectEmpty(&rettVetro)) {
+            origineLibera = o; posizionaFinestra(); dirty = true;
+        }
+    }
+
+    // Una sola foto del vetro già composto (sfondo e icone), limitata al dock.
+    void catturaOndaDock() { fotoOndaDock = catturaDock(); }
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> catturaDock(RECT* posizione = nullptr) {
+        RECT r{};
+        if (!GetWindowRect(vetro,&r) || !IsWindowVisible(vetro)) return {};
+        if (posizione) *posizione = r;
+        const int w=r.right-r.left, h=r.bottom-r.top;
+        if (w<2 || h<2 || w>schermo.right-schermo.left || h>schermo.bottom-schermo.top) return {};
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> foto;
+        HDC sch=GetDC(nullptr), mem=sch ? CreateCompatibleDC(sch) : nullptr;
+        BITMAPINFO info{}; info.bmiHeader={sizeof(BITMAPINFOHEADER),w,-h,1,32,BI_RGB};
+        void* dati=nullptr;
+        HBITMAP bmp=mem ? CreateDIBSection(mem,&info,DIB_RGB_COLORS,&dati,nullptr,0) : nullptr;
+        if (bmp) {
+            auto vecchia=SelectObject(mem,bmp);
+            if (BitBlt(mem,0,0,w,h,sch,r.left,r.top,SRCCOPY|CAPTUREBLT) && GdiFlush()) {
+                auto prop=D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE,D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_IGNORE),96,96);
+                dc->CreateBitmap(D2D1::SizeU(w,h),dati,w*4,&prop,&foto);
+            }
+            SelectObject(mem,vecchia); DeleteObject(bmp);
+        }
+        if(mem) DeleteDC(mem);
+        if(sch) ReleaseDC(nullptr,sch);
+        return foto;
+    }
+    static constexpr float durataFronte = .90f;
+    static constexpr float velocitaAnimazionePresa = 2.00f;
+    // Decelerazione uniforme: la derivata passa da 4/3 a 2/3.
+    static float avanzamentoOnda(float u) { return u*(4-u)/3; }
+    // Inversa della stessa curva per sincronizzare rifrazione e accensione del bordo.
+    static float arrivoOnda(float dist,float massimo) {
+        const float x=std::clamp(dist/massimo,0.f,1.f);
+        return durataFronte*3*x/(2+std::sqrt(4-3*x));
+    }
+    void rifrazioneDock(const D2D1_RECT_F& f,float tempo,float massimo) {
+        if (!fotoOndaDock) return;
+        if (tempo>durataFronte+.23f) { fotoOndaDock.Reset(); return; }
+        const float w=f.right-f.left,h=f.bottom-f.top;
+        auto foto=fotoOndaDock->GetSize();
+        const float passo=std::max(4.f,std::round(5*dpi)), margine=2*dpi;
+        for(float y=margine;y+passo<=h-margine;y+=passo) for(float x=margine;x+passo<=w-margine;x+=passo) {
+            const float rx=x+passo/2-w/2, ry=y+passo/2-h/2, dist=std::hypot(rx,ry);
+            const float eta=tempo-arrivoOnda(dist,massimo);
+            if (eta<=0 || eta>.23f || dist<1) continue;
+            // Le celle restano all'interno del bordo arrotondato.
+            if (std::hypot(std::max(0.f,std::abs(rx)+passo/2-w/2+RAGGIO),std::max(0.f,std::abs(ry)+passo/2-h/2+RAGGIO))>RAGGIO) continue;
+            const float inv=std::exp(-19*eta), sposta=12*dpi*std::sin(39*eta)*inv;
+            const float sx=std::clamp(x+rx/dist*sposta,0.f,w-passo), sy=std::clamp(y+ry/dist*sposta,0.f,h-passo);
+            dc->DrawBitmap(fotoOndaDock.Get(),{f.left+x,f.top+y,f.left+x+passo,f.top+y+passo},
+                std::min(1.f,inv*3)*std::min(1.f,eta*130),D2D1_INTERPOLATION_MODE_LINEAR,
+                {sx*foto.width/w,sy*foto.height/h,(sx+passo)*foto.width/w,(sy+passo)*foto.height/h});
+        }
+    }
+    void animaPresa(double) {
+        const auto f = superficiePresa;
+        const float w = f.right-f.left, h = f.bottom-f.top, sp = 1.1f*dpi;
+        if (std::min(w,h) <= 2*sp) return;
+        const D2D1_POINT_2F centro{(f.left+f.right)/2,(f.top+f.bottom)/2};
+        const float tempo = float(adesso()-ondaDa)*velocitaAnimazionePresa;
+        const float massimo = std::hypot(w,h)*0.5f;
+        const float u = std::clamp(tempo/durataFronte,0.f,1.f);
+        const float raggio = massimo*avanzamentoOnda(u);
+        rifrazioneDock(f,tempo,massimo);
+        if (u < 1 && raggio > 0) {
+            if (!ondaPresa) {
+                const D2D1_GRADIENT_STOP stop[] = {{0,{0.4f,0.7f,1,0}}, {.77f,{0.4f,0.7f,1,0}},
+                    {.89f,{0.7f,0.82f,1,0.38f}}, {1,{0.7f,0.55f,1,0}}};
+                Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> colori;
+                if (SUCCEEDED(dc->CreateGradientStopCollection(stop,4,&colori)))
+                    dc->CreateRadialGradientBrush(D2D1::RadialGradientBrushProperties(centro,{0,0},1,1),colori.Get(),&ondaPresa);
+            }
+            if (ondaPresa) {
+                ondaPresa->SetOpacity(1-u*u);
+                ondaPresa->SetCenter(centro); ondaPresa->SetRadiusX(raggio); ondaPresa->SetRadiusY(raggio);
+                dc->FillRoundedRectangle({f,RAGGIO,RAGGIO},ondaPresa.Get());
+            }
+        }
+        if (f.left != ultimoContorno.left || f.right != ultimoContorno.right || f.top != ultimoContorno.top ||
+            f.bottom != ultimoContorno.bottom || RAGGIO != ultimoRaggioPresa) {
+            perimetro.clear();
+            const float m = sp/2, r = std::max(0.f,RAGGIO-m);
+            Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> g;
+            if (FAILED(f2d->CreateRoundedRectangleGeometry({{f.left+m,f.top+m,f.right-m,f.bottom-m},r,r},&g))) return;
+            float lunghezza = 0; if (FAILED(g->ComputeLength(nullptr,&lunghezza))) return;
+            const int n = std::clamp(int(lunghezza/(5*dpi)),48,512);
+            for (int i=0;i<n;++i) {
+                D2D1_POINT_2F p{};
+                if (FAILED(g->ComputePointAtLength(lunghezza*i/n,nullptr,&p,nullptr))) { perimetro.clear(); return; }
+                perimetro.push_back(p);
+            }
+            ultimoContorno=f; ultimoRaggioPresa=RAGGIO;
+        }
+        constexpr D2D1_COLOR_F tinte[] = {{.24f,.52f,1,1},{.66f,.36f,1,1},{1,.34f,.66f,1},{1,.60f,.24f,1},{.30f,.86f,1,1}};
+        for (size_t i=0;i<perimetro.size();++i) {
+            const auto p=perimetro[i];
+            const float luce=std::clamp((tempo-arrivoOnda(std::hypot(p.x-centro.x,p.y-centro.y),massimo))/.38f,0.f,1.f);
+            const float alfa=.86f*luce*luce*(3-2*luce);
+            const float fase=5*std::fmod(float(i)/perimetro.size()+tempo*.40f,1.f);
+            const int k=int(fase)%5; const float v=fase-int(fase);
+            const auto a=tinte[k], b=tinte[(k+1)%5];
+            pennello->SetColor({a.r+(b.r-a.r)*v,a.g+(b.g-a.g)*v,a.b+(b.b-a.b)*v,alfa});
+            dc->DrawLine(p,perimetro[(i+1)%perimetro.size()],pennello,sp,tratto);
+        }
+    }
     void render(double t) {
         // chiaro o scuro: dal tema, o da quanto e' chiaro il colore scelto per il dock (puntini, separatori, testi)
         const bool scuro = coloreAuto ? temaScuro() : fondoScuro;
@@ -2538,7 +2919,7 @@ private:
             movimento = true;
         }
         // con un pannello del centro di controllo aperto (anche dal notch) il dock resta su; scende quando si chiude
-        const bool giu = spostamento || (vuoleNascondersi && !rivelato && t > rivelaFino && !lAperto && nessunaScheda() && !dockSu);
+        const bool giu = !presaDock && (spostamento || (vuoleNascondersi && !rivelato && t > rivelaFino && !lAperto && nessunaScheda() && !dockSu));
         if (giu) movimento |= molla(yNascosto, velNascosto, fuori, 260, 0.9);
         else movimento |= molla(yNascosto, velNascosto, 0, 340, 0.42);
         const bool giuI = spostamento || (vuoleNascondersiI && !rivelatoI && nessunaScheda() && !dockSu);
@@ -2576,8 +2957,19 @@ private:
         const float fondoL = std::round(sinistra - PAD + (float)std::min(0.0, tiroX));
         const float fondoR = std::round(sinistra + tot + PAD + (float)std::max(0.0, tiroX));
         const float fondoT = std::round(baseT - (float)tiroY);
-        disegnaFondo({fondoL, fondoT, fondoR, fondoB}, scuro, opacita, coloreAuto ? nullptr : &coloreFondo);
-        aggiornaVetro(vetro, rettVetro, fondoL, fondoT, fondoR, fondoB);
+        const D2D1_COLOR_F tinta = !coloreAuto ? coloreFondo :
+            scuro ? D2D1::ColorF(0.12f, 0.12f, 0.14f) : D2D1::ColorF(1, 1, 1);
+        dc->SetTransform(D2D1::Matrix3x2F::Identity());
+        // (col centro o il launcher nati dal dock la tinta la mette il vetro composto, tintaCentro: qui sarebbe doppia)
+        if (!(centroDalDock || launcherDalDock) || !vetroComposto) vetrodock::disegnaSuperficie(dc, pennello, fis({fondoL, fondoT, fondoR, fondoB}), RAGGIO, dpi,
+                                    tinta, opacita / 100.0f, luceBordo / 100.0f);
+        superficiePresa = fis({fondoL, fondoT, fondoR, fondoB});
+        if (muoveDock) {
+            const float cima = dim.empty() ? fondoT : std::min(fondoT,yb-*std::max_element(dim.begin(),dim.end()));
+            posizionaPresa(fis({fondoL-2*dpi,cima-2*dpi,fondoR+2*dpi,fondoB+2*dpi}));
+        }
+        piano();
+        // The separate Dock-to-panel glass morph is intentionally not enabled in this port.
         zonaDockL = fondoL; zonaDockR = fondoR;
 
         // icone (la trascinata per ultima, sopra le altre)
@@ -2750,8 +3142,9 @@ private:
         etichettaAlfa = et;
         if (etichettaAlfa > 0.01 && !etichettaTesto.empty()) disegnaEtichetta(scuro);
         dc->SetTransform(D2D1::Matrix3x2F::Identity());   // (lo stesso contesto disegna launcher e pannelli: senza il giro del lato)
+        if (muoveDock) animaPresa(t);
         controllaGpu(dc->EndDraw());
-        inMovimento = movimento;
+        inMovimento = movimento || presaDock;
 
         // la regione della finestra limita i clic al dock (con le icone ingrandite) e all'isola di stato
         float regTop = fondoT;
@@ -2781,21 +3174,20 @@ private:
         }
     }
 
-    // velo chiaro, bordo luminoso e sottile contorno scuro: stessa forma del vetro sotto
-    // fondo di vetro (velo e bordi sopra il vetro acrilico); a: opacita' (quella del dock, impostazione; 1 i pannelli)
-    // tinta: colore scelto per il dock (nullptr: chiaro o scuro col tema), piu' coprente perche' si veda
+    // Neutral tint and edge treatment; adjustable Dock glass is rendered by vetrodock.
+    // a is the Dock/panel opacity multiplier; tinta optionally supplies a custom surface color.
     void disegnaFondo(const D2D1_RECT_F& f, bool scuro, float a = 1, const D2D1_COLOR_F* tinta = nullptr) {
-        const float velo = materialeVetro == 6 ? 0.25f : materialeVetro == 7 ? 0.12f : tinta ? 0.62f : (scuro ? 0.35f : 0.38f);
+        const float velo = tinta ? 0.62f : (scuro ? 0.35f : 0.38f);
         pennello->SetColor(tinta ? D2D1::ColorF(tinta->r, tinta->g, tinta->b, velo * a)
                                  : scuro ? D2D1::ColorF(0.12f, 0.12f, 0.14f, velo * a) : D2D1::ColorF(1, 1, 1, velo * a));
         dc->FillRoundedRectangle({f, RAGGIO, RAGGIO}, pennello);
-        if (materialeVetro != 7) {
-            const float bordo = materialeVetro == 6 ? 0.58f : (scuro ? 0.14f : 0.75f);
-            pennello->SetColor(D2D1::ColorF(1, 1, 1, bordo * a));
-            dc->DrawRoundedRectangle({{f.left + 0.5f, f.top + 0.5f, f.right - 0.5f, f.bottom - 0.5f}, std::max(0.0f, RAGGIO - 0.5f), std::max(0.0f, RAGGIO - 0.5f)}, pennello, materialeVetro == 6 ? 1.5f : 1.0f);
-        }
+        const float bordo = scuro ? 0.14f : 0.75f;
+        pennello->SetColor(D2D1::ColorF(1, 1, 1, bordo * a));
+        dc->DrawRoundedRectangle({{f.left + 0.5f, f.top + 0.5f, f.right - 0.5f, f.bottom - 0.5f},
+                                  std::max(0.0f, RAGGIO - 0.5f), std::max(0.0f, RAGGIO - 0.5f)}, pennello, 1.0f);
         pennello->SetColor(D2D1::ColorF(0, 0, 0, (scuro ? 0.45f : 0.10f) * a));
-        dc->DrawRoundedRectangle({{f.left - 0.5f, f.top - 0.5f, f.right + 0.5f, f.bottom + 0.5f}, RAGGIO + 0.5f, RAGGIO + 0.5f}, pennello, 1.0f);
+        dc->DrawRoundedRectangle({{f.left - 0.5f, f.top - 0.5f, f.right + 0.5f, f.bottom + 0.5f},
+                                  RAGGIO + 0.5f, RAGGIO + 0.5f}, pennello, 1.0f);
     }
 
     void disegnaEtichetta(bool scuro) {
@@ -3077,7 +3469,7 @@ private:
     widget::Istantanea wid;              // l'ultima copia, per il disegno
     jumplist::Indice jumpList;           // comandi delle app (tasto destro sulle icone), letti dai file di Windows
     IDWriteTextFormat* fmtNotizia = nullptr;
-    enum Azione { A_APP, A_TUTTE, A_RETE, A_BLUETOOTH, A_VOLUME, A_MUTO, A_AUDIO, A_SCHERMO, A_ENERGIA, A_IMPOSTAZIONI,
+    enum Azione { A_APP, A_TUTTE, A_RETE, A_BLUETOOTH, A_VOLUME, A_MUTO, A_AUDIO, A_SCHERMO, A_ENERGIA, A_RISPARMIO, A_IMPOSTAZIONI,
                   A_NOTIFICA, A_RIMUOVI, A_CANCELLA, A_IMPOST_NOTIFICHE, A_TEMA, A_FLUIDWIN, A_LUMINOSITA,
                   A_WIDGET, A_SFONDO, A_NOTIZIA, A_NOTIFICHE, A_INDIETRO, A_SVEGLIO, A_SILENZIO, A_TIMER, A_MICROFONO,
                   A_MIXER_VOL, A_MIXER_MUTO, A_MIXER_PRED, A_ALTRE_USCITE,
@@ -3102,6 +3494,12 @@ private:
     void scegliLuogo(int i);
     void menuFonte(const D2D1_RECT_F& r);
     sistema::Sistema sis;                // Wi-Fi, Bluetooth e luminosita' (letti e cambiati in un thread a parte)
+    static constexpr GUID guidRisparmio{0x550e8400,0xe29b,0x41d4,{0xa7,0x16,0x44,0x66,0x55,0x44,0x00,0x00}};
+    HPOWERNOTIFY avvisiRisparmio = nullptr;
+    int statoRisparmio = -1;
+    bool risparmioEnergiaAttivo() const {
+        return statoRisparmio < 0 ? sistema::Sistema::risparmioEnergia() : statoRisparmio != 0;
+    }
     double temaK = -1;                   // simbolo del tema: 0 sole (chiaro) .. 1 luna (scuro), animato
     bool trascinaLum = false;
     // notifiche (pannello dell'ora)
@@ -3195,7 +3593,7 @@ private:
 
     bool pannelloDaDisegnare() const;
 
-    bool creaPannello(HINSTANCE inst);
+    bool creaPannello(HINSTANCE inst, bool principale = false);
 
     void apriPannello(int tipo);
 
@@ -3222,6 +3620,15 @@ private:
     void cediPannello();
 
     float altezzaControllo() const;
+    struct MisureControllo {
+        float tessera, spazioRiga, cursore, raggioScorciatoia;
+        float altezza(int extra) const {
+            return 12 + 4*tessera + 3*spazioRiga + 12 + cursore + extra*(6+cursore)
+                   + 6 + 32 + 10 + 2*raggioScorciatoia + 4 + 18 + 10;
+        }
+    };
+    static constexpr MisureControllo controlloNormale{46, 6, 34, 19};
+    static constexpr MisureControllo controlloStretto{40, 4, 30, 17};
 
     bool controlloCompatto() const;
     int righeControllo() const;
@@ -3229,7 +3636,9 @@ private:
     bool rigaBatteria() const;
     // altezza del centro di controllo rifatta se le sue righe sono cambiate a pannello aperto
     void riadattaControllo() {
-        const float nuova = std::min(altezzaControllo(), altezzaMassimaP());
+        if (paginaImpostazioni) return;
+        // (altezzaVista: col dock ai lati il centro di controllo riempie il vetro, vedi scalaLato)
+        const float nuova = altezzaVista(P_CONTROLLO);
         if (nuova != PH) {   // (col dock in alto resta fermo il bordo in alto, sotto il dock)
             PH = nuova;
             if (lato == 1) rettPannello.bottom = rettPannello.top + (int)PH; else rettPannello.top = rettPannello.bottom - (int)PH;
@@ -3240,6 +3649,7 @@ private:
     void nascondiPannello();
 
     void posizionaPannello(double k);
+    void allineaPannelloAlDock();
 
     bool renderPannello();
 
@@ -3294,11 +3704,12 @@ private:
         else if (a == A_SILENZIO) simboloLuna(cx, cy);
         else if (a == A_TIMER) simboloTimer(cx, cy);
         else if (a == A_MICROFONO) simboloMicrofono(cx, cy, acceso);
+        else if (a == A_FLUIDWIN) simboloIngranaggio(cx, cy);
         else simboloGoccia(cx, cy);
         pennello->SetColor(ink);
-        scrivi(titolo, fmtVoce, {cx + 26 * dpi, cy - 18 * dpi, r.right - margine * dpi, cy});
+        scrivi(titolo, fmtVoce, {cx + 22 * dpi, cy - 18 * dpi, r.right - margine * dpi, cy});
         pennello->SetColor({ink.r, ink.g, ink.b, ink.a * 0.62f});
-        scrivi(sotto, fmtSotto, {cx + 26 * dpi, cy, r.right - margine * dpi, cy + 17 * dpi});
+        scrivi(sotto, fmtSotto, {cx + 22 * dpi, cy, r.right - margine * dpi, cy + 17 * dpi});
     }
 
     void disegnaControllo(bool scuro, D2D1_COLOR_F ink);
@@ -3517,6 +3928,26 @@ private:
                 SetWindowPos(h, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
             }
             return;
+        }
+        if (h == vetro && vetroComposto &&
+            !sfondoDock.imposta((float)sfocatura, saturazione / 100.0f, dpi, RAGGIO,
+                               pieno.right - pieno.left, pieno.bottom - pieno.top, pieno.left - nuovo.left, pieno.top - nuovo.top)) {
+            scrivi("vetro del dock: aggiornamento composizione fallito, uso acrilico di Windows");
+            const bool daMostrare = IsWindowVisible(h) || GetPropW(h, VETRO_FUORI);
+            sfondoDock.chiudi(); vetroComposto = false;
+            HWND acrilico = creaVetro(GetModuleHandleW(nullptr));
+            if (acrilico) {
+                DestroyWindow(h);
+                h = vetro = acrilico;
+                BOOL sc = coloreAuto ? temaScuro() : fondoScuro;
+                DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &sc, sizeof(sc));
+                if (daMostrare) SetPropW(h, VETRO_FUORI, (HANDLE)1);
+                ultimo = {};
+            }
+        }
+        if (h == vetro && vetroComposto) {
+            const auto tinta = !coloreAuto ? coloreFondo : temaScuro() ? D2D1::ColorF(.12f,.12f,.14f) : D2D1::ColorF(1,1,1);
+            sfondoDock.tintaCentro(false, tinta, opacita / 100.f, pieno.right-pieno.left, pieno.bottom-pieno.top);
         }
         const bool rimetti = GetPropW(h, VETRO_FUORI) && attivo && !nascostoSchermoIntero;
         if (!EqualRect(&nuovo, &ultimo) || rimetti) {
@@ -3737,6 +4168,34 @@ public:
     // apre le impostazioni di FluidWin (dal centro di controllo): da = rettangolo del vetro del pannello sullo schermo,
     // da cui le impostazioni crescono
     void (*impostazioni)(const RECT* da) = nullptr;
+    bool paginaImpostazioni = false;
+    double extraImpostazioni = 0, velocitaExtraImpostazioni = 0;
+    static constexpr float larghezzaExtraImpostazioni = 136;
+    static constexpr float LARGHEZZA_IMPOSTAZIONI = 640;   // larghezza minima delle impostazioni nel pannello (px a 100%)
+    // px in piu' verso cui si allarga il pannello quando diventa le impostazioni (calcolato al clic: abbastanza perche'
+    // le impostazioni abbiano testi della loro misura normale, non rimpiccioliti)
+    float extraImpostazioniObiettivo = 0;
+    // Dock ai lati: il centro di controllo nasce dal vetro del dock, che e' alto quanto il dock. Il pannello prende
+    // tutta quell'altezza (prima stava centrato, piu' basso, e il vetro unito restava vuoto sopra e sotto) e il centro
+    // di controllo si ingrandisce di questo fattore per riempirla, larghezza compresa (1: dock in basso o in alto)
+    float scalaLato = 1;
+    static constexpr float SCALA_LATO_MAX = 1.45f;
+    // altezza (px della misura naturale) che avanza oltre scalaLato: disegnaControllo la divide fra i gruppi (tessere,
+    // cursori, uscita, scorciatoie) invece di lasciarla vuota sopra e sotto. 0 tranne mentre si disegna
+    float riempiControllo = 0;
+    void (*dipingiImpostazioni)(ID2D1RenderTarget*, ID2D1SolidColorBrush*, bool) = nullptr;
+    HWND (*ingressoImpostazioni)() = nullptr;
+    void aggiornaPaginaImpostazioni() {
+        if (slotCorrente == 0) pDirty = true; else altra.pDirty = true;
+    }
+    void (*mostraPaginaImpostazioni)(HWND, LONG) = nullptr;
+    void (*adattaPaginaImpostazioni)() = nullptr;
+    void (*staccaPaginaImpostazioni)() = nullptr;
+    void tornaAiComandi() {
+        usa(0); paginaImpostazioni = false;
+        PH = altezzaVista(P_CONTROLLO); pDirty = pAnimazione = true;
+        SetFocus(pannello);
+    }
     void (*esci)() = nullptr;   // "Esci da FluidWin" (issue #16): l'uscita normale, che rimette Windows com'era
     // le impostazioni aperte dal centro di controllo si sono richiuse nel suo rettangolo: il centro ricompare li'
     void riapriControllo();
@@ -3777,9 +4236,7 @@ private:
 
     void disegnaIconaApp(const D2D1_RECT_F& r, float alfa, bool scuro);
 
-    // l'icona del centro di controllo: la stessa piastrella di vetro di "App", con i due interruttori di iOS (quello in
-    // alto acceso, azzurro; quello in basso spento)
-    // cestino: stesso fondo dell'icona del centro di controllo, secchio con coperchio (pieno o vuoto, uguale:
+    // cestino: piastrella di vetro e secchio con coperchio (pieno o vuoto, uguale:
     // l'utente non voleva i fogli che spuntavano).
     // Con dei file trascinati sopra il coperchio si alza un poco
     void disegnaIconaCestino(const D2D1_RECT_F& r, float alfa, bool scuro, bool sopraDrop) {
@@ -4027,8 +4484,25 @@ private:
         return r;
     }
 
+    bool anteprimaPropriaASchermoIntero(int i) const {
+        if (i < 0 || i >= (int)voci.size()) return false;
+        const HWND fg = GetForegroundWindow();
+        if (!fg) return false;
+        const auto& finestre = voci[i].finestre;
+        for (HWND h : {GetAncestor(fg, GA_ROOT), GetAncestor(fg, GA_ROOTOWNER)}) {
+            if (!h || std::find(finestre.begin(), finestre.end(), h) == finestre.end() || !IsWindowVisible(h) || IsIconic(h)) continue;
+            if (IsZoomed(h)) return true;
+            RECT r{};
+            MONITORINFO mi{}; mi.cbSize = sizeof(mi);
+            if (!GetWindowRect(h, &r) || !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONULL), &mi)) continue;
+            const RECT& m = mi.rcMonitor;
+            if (r.left <= m.left + 2 && r.top <= m.top + 2 && r.right >= m.right - 2 && r.bottom >= m.bottom - 2) return true;
+        }
+        return false;
+    }
+
     void apriAnteprime(int i) {
-        if (i < 0 || i >= (int)voci.size()) return;
+        if (i < 0 || i >= (int)voci.size() || anteprimaPropriaASchermoIntero(i)) return;
         const Voce& v = voci[i];
         if (!ant.scegli) {
             ant.scegli = [this](HWND h) { if (IsWindow(h)) portaDavanti(h); };
@@ -4056,16 +4530,17 @@ private:
     }
 
     void controllaAnteprime() {
+        if (presaDock) return;
         const double ora = adesso();
         const bool libero = premuta < 0 && !trascinando && menu::aperti == 0 && !lAperto && nessunaScheda() && attivo;
         const int s = (mouseDentro && mouseSulDock && libero) ? sopra : -1;
-        const bool conFinestre = s >= 0 && s < (int)voci.size() && !voci[s].uscente && !voci[s].finestre.empty() &&
+        const bool conFinestre = s >= 0 && s < (int)voci.size() && !voci[s].uscente && !voci[s].finestre.empty() && !anteprimaPropriaASchermoIntero(s) &&
                                  voci[s].avvio != AVVIO_LAUNCHER && voci[s].avvio != AVVIO_CONTROLLO;
         if (s != antCandidata) { antCandidata = s; antSopraT = ora; }
         if (ant.aperta()) {
             ant.riconcilia();   // (via le schede delle finestre chiuse, anche con il mouse sopra)
             if (!ant.aperta()) return;
-            if (!libero) { ant.chiudi(); return; }
+            if (!libero || anteprimaPropriaASchermoIntero(ant.icona())) { ant.chiudi(); return; }
             if (ant.mouseSopra() || s == ant.icona()) { antFuoriT = -1; return; }
             if (conFinestre && ora - antSopraT > 0.15) { apriAnteprime(s); return; }   // un'altra icona: passa a quella
             if (antFuoriT < 0) antFuoriT = ora;
@@ -4199,8 +4674,9 @@ private:
             if (s == 2) { SHEmptyRecycleBinW(icone, nullptr, 0); cestinoPieno = false; giroCestino = 0; dirty = true; }   // (chiede conferma Windows)
             return;
         }
-        // eseguibile vero sul disco (non quelli protetti delle app dello Store)
-        const bool exeVero = !v.exe.empty() && v.exe.find(L"\\windowsapps\\") == std::wstring::npos &&
+        // eseguibile vero sul disco (non quelli protetti delle app dello Store ne' ApplicationFrameHost)
+        const bool appFrame = v.exe.find(L"applicationframehost") != std::wstring::npos;
+        const bool exeVero = !v.exe.empty() && !appFrame && v.exe.find(L"\\windowsapps\\") == std::wstring::npos &&
                              GetFileAttributesW(v.exe.c_str()) != INVALID_FILE_ATTRIBUTES;
         const bool store = v.avvio.rfind(L"shell:", 0) == 0;
         const bool collegamento = v.fissata && v.avvio.size() > 4 && minuscolo(v.avvio.substr(v.avvio.size() - 4)) == L".lnk";
@@ -4272,6 +4748,9 @@ private:
             voci.push_back(menu::separatore());
             voci.push_back(menu::voce(testi::t(L"Aggiungi al dock", L"Add to dock"), 6));
             voci.push_back(menu::voce(testi::t(L"Nascondi dal dock", L"Hide from dock"), 7));
+        } else if (store) {
+            voci.push_back(menu::separatore());
+            voci.push_back(menu::voce(testi::t(L"Nascondi dal dock", L"Hide from dock"), 7));
         }
         if (!v.finestre.empty()) {
             voci.push_back(menu::separatore());
@@ -4322,7 +4801,12 @@ private:
     }
 
     static LRESULT CALLBACK procVetro(HWND h, UINT m, WPARAM w, LPARAM l) {
-        if (m == WM_PAINT) { PAINTSTRUCT ps; HDC d = BeginPaint(h, &ps); FillRect(d, &ps.rcPaint, (HBRUSH)GetStockObject(BLACK_BRUSH)); EndPaint(h, &ps); return 0; }
+        if (m == WM_PAINT) {
+            PAINTSTRUCT ps; HDC d = BeginPaint(h, &ps);
+            if (!(GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP))
+                FillRect(d, &ps.rcPaint, (HBRUSH)GetStockObject(BLACK_BRUSH));
+            EndPaint(h, &ps); return 0;
+        }
         if (m == WM_NCCALCSIZE && w) return 0;
         if (m == WM_NCHITTEST) return HTTRANSPARENT;
         if (m == WM_CLOSE) return 0;   // (Alt+F4 o un programma che chiede di chiudere: le finestre del dock restano)
@@ -4333,7 +4817,22 @@ private:
         Motore* d = gIstanza();
         if (!d) return DefWindowProcW(h, m, w, l);
         switch (m) {
+            case WM_POWERBROADCAST:
+                if (w == PBT_POWERSETTINGCHANGE && l) {
+                    const auto* avviso = reinterpret_cast<const POWERBROADCAST_SETTING*>(l);
+                    if (avviso->PowerSetting == guidRisparmio && avviso->DataLength == sizeof(DWORD)) {
+                        DWORD stato;
+                        memcpy(&stato,avviso->Data,sizeof(stato));
+                        d->statoRisparmio = stato != 0;
+                        const int slot = d->slotCorrente;
+                        d->usa(0);
+                        if (d->pannelloTipo == P_CONTROLLO) d->pDirty = true;
+                        d->usa(slot);
+                    }
+                }
+                return TRUE;
             case WM_MOUSEMOVE: {
+                if (d->presaDock) { d->aggiornaPresa(); return 0; }
                 d->diagMosse++;
                 if (!d->mouseDentro) { TRACKMOUSEEVENT tm{sizeof(tm), TME_LEAVE, h, 0}; TrackMouseEvent(&tm); }
                 // movimenti finti (stessa posizione, per esempio dopo un cambio di regione): niente da ridisegnare
@@ -4359,25 +4858,44 @@ private:
                 d->dirty = true;
                 return 0;
             }
-            case WM_CAPTURECHANGED: if (d->trascinando && (HWND)l != h) d->fineTrascina(); return 0;   // (Esc, un'altra finestra)
+            case WM_CANCELMODE:
+            case WM_CAPTURECHANGED:
+                if (d->presaDock) d->terminaPresa(false);
+                if (d->trascinando && (HWND)l != h) d->fineTrascina();
+                return 0;
             case WM_MOUSELEAVE:
-                if (d->trascinando) return 0;   // (con la cattura il mouse puo' uscire: il trascinamento continua)
+                if (d->trascinando || d->presaDock) return 0;
                 d->mouseDentro = false; d->mouseSulDock = false; d->sopra = -1; d->premuta = -1;
+                d->statoSopra = -1; d->statoPremuto = -1; d->dirty = true;
                 return 0;
             case WM_LBUTTONDOWN: {
                 float x = 0, y = 0; d->logico((float)GET_X_LPARAM(l), (float)GET_Y_LPARAM(l), x, y);
+                const int icona = d->iconaInPunto(x, y);
+                const POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+                const bool sulVetro = pt.x >= d->superficiePresa.left && pt.x <= d->superficiePresa.right &&
+                                      pt.y >= d->superficiePresa.top && pt.y <= d->superficiePresa.bottom;
+                if (!d->presaDock && !d->trascinando && !d->spostamento && (GetKeyState(VK_MENU) & 0x8000) &&
+                    (icona >= 0 || sulVetro || d->sullIsola(x, y))) {
+                    GetCursorPos(&d->puntoPresa);
+                    d->origineIniziale = d->origine();
+                    d->latoPresa = d->latoPrevisto = d->lato;
+                    d->presaDalCentro = x - d->W * .5f; d->presaY = y;
+                    d->anticipoPresa = std::clamp((d->superficiePresa.right-d->superficiePresa.left)*.30f, 120*d->dpi, 240*d->dpi);
+                    d->premuta = d->statoPremuto = -1;
+                    d->presaDa = adesso(); d->presaDock = true;
+                    SetCapture(h); d->ant.chiudi(); d->dirty = true; return 0;
+                }
                 if (d->sullIsola(x, y)) d->statoPremuto = d->statoInPunto(x, y);
                 else {
-                    d->premuta = d->iconaInPunto(x, y);
-                    // (cattura: il trascinamento segue il mouse anche se esce un poco dal dock)
+                    d->premuta = icona;
                     if (d->premuta >= 0) { d->premutaX = x; SetCapture(h); }
                 }
-                d->ant.chiudi();   // (clic su un'icona: le anteprime se ne vanno)
-                d->dirty = true; return 0;
+                d->ant.chiudi(); d->dirty = true; return 0;
             }
             case WM_LBUTTONUP: {
+                if (d->presaDock) { d->terminaPresa(true); return 0; }
                 float x = 0, y = 0; d->logico((float)GET_X_LPARAM(l), (float)GET_Y_LPARAM(l), x, y);
-                if (d->trascinando) { d->fineTrascina(); d->statoPremuto = -1; return 0; }   // (posata: niente clic)
+                if (d->trascinando) { d->fineTrascina(); d->statoPremuto = -1; return 0; }
                 if (GetCapture() == h) ReleaseCapture();
                             if (d->statoPremuto >= 0) {
                     const int i = d->statoInPunto(x, y);

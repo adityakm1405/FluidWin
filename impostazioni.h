@@ -44,7 +44,8 @@ struct Valori {
     bool oraDock = false;         // ora e data in fondo al dock, dopo il centro di controllo
     int dockLato = 0;             // bordo del dock: 0 in basso, 1 in alto, 2 a sinistra, 3 a destra (1.3.0, Fase 3; il notch va in basso col dock in alto)
     bool dockAuto = true;         // dock a scomparsa sotto le finestre ingrandite o che lo coprono
-    int dockOpacita = 100;        // opacita' del fondo del dock, in percento (OPACITA_MIN..100)
+    int dockOpacita = 30;         // tint opacity (8..90%)
+    int dockSfocatura = 22, dockSaturazione = 120, dockBordo = 60;
     int dockIcone = 42;           // lato delle icone del dock a riposo, px a 100% (ICONE_MIN..ICONE_MAX); l'altezza segue
     int dockDistanza = 6;         // distanza fra le icone del dock, px a 100% (DISTANZA_MIN..DISTANZA_MAX)
     int dockMargine = 8;          // distanza fra dock e bordo dello schermo, px
@@ -61,7 +62,6 @@ struct Valori {
     std::wstring dockStartIconPath, dockDownloadIconPath, dockTrashIconPath;
     DWORD dockColore = 0;         // colore condiviso dal vetro dock e centro di controllo
     DWORD dockTestoColore = 0;    // colore condiviso del testo; 0 segue il tema
-    int dockMateriale = 3;        // DWM: 1 none, 2 Mica, 3 Desktop Acrylic, 4 Mica Alt
     int dockLogoStart = 0;        // 0 Windows, 1 Apple
     int dockDownloadIconStyle = 0; // 0 Default, 1 Custom
     int dockTrashIconStyle = 0;    // 0 Windows 10 (default), 1 Windows 11, 2 macOS, 3 Custom
@@ -167,7 +167,15 @@ inline void carica() {
     v.oraDock = leggiDword(L"OraDock", 0);
     v.dockAuto = leggiDword(L"DockAutoNascosto", 1);
     { const DWORD l = leggiDword(L"DockLato", 0); v.dockLato = l <= 3 ? (int)l : 0; }
-    v.dockOpacita = std::clamp((int)leggiDword(L"DockOpacita", 100), OPACITA_MIN, 100);
+    const DWORD tintaSalvata = leggiDword(L"DockOpacitaTinta", 0xFFFFFFFF);
+    if (tintaSalvata != 0xFFFFFFFF) v.dockOpacita = std::clamp((int)tintaSalvata, 8, 90);
+    else {
+        const int vecchia = std::clamp((int)leggiDword(L"DockOpacita", 100), 20, 100);
+        v.dockOpacita = 8 + MulDiv(vecchia - 20, 22, 80);
+    }
+    v.dockSfocatura = std::clamp((int)leggiDword(L"DockSfocatura", 22), 0, 40);
+    v.dockSaturazione = std::clamp((int)leggiDword(L"DockSaturazione", 120), 50, 200);
+    v.dockBordo = std::clamp((int)leggiDword(L"DockBordo", 60), 0, 100);
     v.dockIcone = std::clamp((int)leggiDword(L"DockIcone", 42), ICONE_MIN, ICONE_MAX);
     v.dockDistanza = std::clamp((int)leggiDword(L"DockDistanza", 6), DISTANZA_MIN, DISTANZA_MAX);
     v.dockMargine = std::clamp((int)leggiDword(L"DockMargine", 8), MARGINE_MIN, MARGINE_MAX);
@@ -206,7 +214,6 @@ inline void carica() {
     }
     v.dockColore = leggiDword(L"DockColore", 0) & (COLORE_SCELTO | 0xFFFFFF);
     v.dockTestoColore = leggiDword(L"DockTestoColore", 0) & (COLORE_SCELTO | 0xFFFFFF);
-    { const DWORD m = leggiDword(L"DockMateriale", 3); v.dockMateriale = (m >= 1 && m <= 7) ? (int)m : 3; }
     { const DWORD l = leggiDword(L"DockLogoStart", 0); v.dockLogoStart = l <= 2 ? (int)l : 0; }
     v.dockSpazio = leggiDword(L"DockSpazio", 0);
     v.dockSchermi = leggiDword(L"DockAltriSchermi", 1);
@@ -238,9 +245,13 @@ inline void salva() {
     scriviDword(L"TimerColoreFine", v.timerColoreFine);
     scriviDword(L"NotchMateriale", (DWORD)v.notchMateriale); scriviDword(L"NotchDimensione", (DWORD)v.notchDimensione);
     scriviDword(L"OraDock", v.oraDock);
-    scriviDword(L"DockAutoNascosto", v.dockAuto); scriviDword(L"DockLato", (DWORD)v.dockLato); scriviDword(L"DockOpacita", (DWORD)v.dockOpacita);
+    scriviDword(L"DockAutoNascosto", v.dockAuto); scriviDword(L"DockLato", (DWORD)v.dockLato);
+    scriviDword(L"DockOpacitaTinta", (DWORD)v.dockOpacita);
+    scriviDword(L"DockSfocatura", (DWORD)v.dockSfocatura);
+    scriviDword(L"DockSaturazione", (DWORD)v.dockSaturazione);
+    scriviDword(L"DockBordo", (DWORD)v.dockBordo);
     scriviDword(L"DockIcone", (DWORD)v.dockIcone); scriviDword(L"DockColore", v.dockColore);
-    scriviDword(L"DockTestoColore", v.dockTestoColore); scriviDword(L"DockMateriale", (DWORD)v.dockMateriale);
+    scriviDword(L"DockTestoColore", v.dockTestoColore);
     scriviDword(L"DockLogoStart", (DWORD)v.dockLogoStart); scriviDword(L"DockDistanza", (DWORD)v.dockDistanza);
     scriviDword(L"DockMargine", (DWORD)v.dockMargine);
     scriviDword(L"DockIngrandimentoHover", (DWORD)v.dockIngrandimentoHover);
@@ -632,8 +643,14 @@ private:
          L" %", &Valori::visualizzatorePesoCentro, 0, 200, 5, S_NOTCH},
         {L"Peso fine visualizzatore", L"Visualizer end weighting", L"Intensita' all'estremita' destra", L"Response at the right edge",
          L" %", &Valori::visualizzatorePesoFine, 0, 200, 5, S_NOTCH},
-        {L"Opacità", L"Opacity", L"Il vetro di dock e centro di controllo; le icone restano piene", L"Dock and Control Center glass; icons stay solid",
-         L"%", &Valori::dockOpacita, OPACITA_MIN, 100, OPACITA_PASSO, S_DOCK},
+        {L"Blur", L"Blur", L"Rende morbidi i dettagli dietro il dock", L"Softens detail behind the dock",
+         L" px", &Valori::dockSfocatura, 0, 40, 1, S_DOCK},
+        {L"Opacità della tinta", L"Tint opacity", L"Quanto colore copre il vetro", L"How much tint covers the glass",
+         L" %", &Valori::dockOpacita, 8, 90, 1, S_DOCK},
+        {L"Saturazione", L"Saturation", L"Intensità dei colori dello sfondo", L"Color intensity of the backdrop",
+         L" %", &Valori::dockSaturazione, 50, 200, 5, S_DOCK},
+        {L"Luce del bordo", L"Edge light", L"Intensità del riflesso sul bordo", L"Strength of the rim highlight",
+         L" %", &Valori::dockBordo, 0, 100, 5, S_DOCK},
     };
     static constexpr int Z_CURSORE = 500;
     std::vector<D2D1_RECT_F> binari = std::vector<D2D1_RECT_F>(cursori.size());   // dove si e' disegnato ogni cursore
@@ -655,7 +672,7 @@ private:
     static constexpr int N_COLORI = sizeof(COLORI) / sizeof(COLORI[0]);
     static constexpr int Z_COLORE_MIO = Z_COLORE + 1 + N_COLORI;
     static constexpr int Z_TESTO_DOCK = 620, Z_NOTCH_SFONDO = 2000, Z_NOTCH_TESTO = 2020;
-    static constexpr int Z_MATERIALE = 2040, Z_LOGO_START = 2050, Z_NOTCH_MATERIALE = 2070;
+    static constexpr int Z_LOGO_START = 2050, Z_NOTCH_MATERIALE = 2070;
     static constexpr int Z_COLORI_PULSANTI_MEDIA = 2100, Z_COLORE_VISUALIZZATORE = 2120;
     static constexpr int Z_COLORE_VISUALIZZATORE_FINE = 2140;
     static constexpr int Z_STILE_VISUALIZZATORE = 2180;
@@ -924,11 +941,6 @@ private:
         }
         if (id >= Z_TIMER_COLORE_FINE && id <= Z_TIMER_COLORE_FINE + N_COLORI + 1) {
             scegliColore(valori().timerColoreFine, id, Z_TIMER_COLORE_FINE);
-            salva(); if (cambiato) cambiato(); disegna(); return;
-        }
-        if (id >= Z_MATERIALE && id < Z_MATERIALE + 7) {
-            static constexpr int tipi[] = {3, 2, 4, 5, 6, 7, 1};
-            valori().dockMateriale = tipi[id - Z_MATERIALE];
             salva(); if (cambiato) cambiato(); disegna(); return;
         }
         if (id >= Z_LOGO_START && id < Z_LOGO_START + 3) {
@@ -1505,13 +1517,6 @@ private:
                     testi::t(L"Dock, centro di controllo e Action Center", L"Dock, Control Center and Action Center"), valori().dockColore, Z_COLORE);
             palette(testi::t(L"Colore del testo", L"Text color"),
                     testi::t(L"Tutti i testi di FluidWin", L"All FluidWin text"), valori().dockTestoColore, Z_TESTO_DOCK);
-            const wchar_t* materiali[] = {L"Acrylic", L"Mica", L"Mica Alt", L"Blur", L"Glass", L"Trans.", L"None"};
-            const int materialeScelto = valori().dockMateriale == 3 ? 0 : valori().dockMateriale == 2 ? 1 :
-                valori().dockMateriale == 4 ? 2 : valori().dockMateriale == 5 ? 3 :
-                valori().dockMateriale == 6 ? 4 : valori().dockMateriale == 7 ? 5 : 6;
-            selettore(testi::t(L"Effetto", L"Effect"),
-                      testi::t(L"Dock, Control Center e Action Center", L"Dock, Control Center and Action Center"),
-                      materiali, 7, materialeScelto, Z_MATERIALE);
             const wchar_t* loghi[] = {L"Windows", L"macOS Dock", L"Custom"};
             selettore(testi::t(L"Icona Start", L"Start icon"),
                       testi::t(L"Windows, Dock macOS o immagine personale", L"Windows, macOS Dock or your own image"),

@@ -4076,8 +4076,12 @@ static void applicaImpostazioni() {
     }
     if (gDockOk) {
         gDock.impostaAutoNascondi(v.dockAuto);
-        gDock.impostaOpacita(v.dockOpacita / 100.0f);
-        gDock.impostaMateriale(v.dockMateriale);
+        gDock.impostaMateriale(v.dockSfocatura, v.dockOpacita, v.dockSaturazione, v.dockBordo);
+        gDock.salvaLato = [](int lato) {
+            auto& valori = impostazioni::valori();
+            valori.dockLato = std::clamp(lato, 0, 3);
+            impostazioni::salva();
+        };
         gDock.impostaSpazio(v.dockSpazio);
         gDock.impostaAltriSchermi(v.dockSchermi);
         gDock.impostaAnteprime(v.dockAnteprime);

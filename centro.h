@@ -44,8 +44,13 @@ inline auto Motore::pannelloDaDisegnare() const -> bool {
     return (pannelloTipo != P_NESSUNO && (pDirty || pAnimazione)) || (altra.pannelloTipo != P_NESSUNO && (altra.pDirty || altra.pAnimazione));
 }
 
-inline auto Motore::creaPannello(HINSTANCE inst) -> bool {
-    PWMAX = std::ceil(336 * dpi); PHMAX = std::ceil(760 * dpi);
+inline auto Motore::creaPannello(HINSTANCE inst, bool principale) -> bool {
+    PWMAX = std::ceil(336 * dpi);
+    PHMAX = std::ceil(verticale() ? std::max(760.0f*dpi, float(schermo.bottom-schermo.top)-16*dpi) : 760.0f*dpi);
+    if (principale) {
+        const int larghezzaMonitor = schermo.right - schermo.left;
+        larghezzaSuperficieCentro = (UINT)std::clamp(larghezzaMonitor, (int)PWMAX, (int)D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+    }
     WNDCLASSW wp{}; wp.lpfnWndProc = procPannello; wp.hInstance = inst; wp.lpszClassName = L"FluidWin.Pannello";
     wp.hCursor = LoadCursor(nullptr, IDC_ARROW);
     RegisterClassW(&wp);
@@ -60,7 +65,8 @@ inline auto Motore::creaPannello(HINSTANCE inst) -> bool {
     if (SUCCEEDED(hr)) hr = ad->GetParent(__uuidof(IDXGIFactory2), (void**)&fab);
     if (SUCCEEDED(hr)) {
         DXGI_SWAP_CHAIN_DESC1 sd{};
-        sd.Width = (UINT)PWMAX; sd.Height = (UINT)PHMAX; sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleDesc.Count = 1;
+        sd.Width = principale ? larghezzaSuperficieCentro : (UINT)PWMAX;
+        sd.Height = (UINT)PHMAX; sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleDesc.Count = 1;
         sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = 2;
         sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL; sd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
         hr = fab->CreateSwapChainForComposition(dev, &sd, nullptr, &scP);
@@ -116,7 +122,8 @@ inline auto Motore::apriPannello(int tipo) -> void {
     int y1 = ic.top - stacco;   // (bordo in basso del pannello; col dock in alto e' quello in alto)
     if (lato == 1) y1 = ic.bottom + stacco;
     else if (verticale()) y1 = std::min((int)ic.bottom + (int)PAD, (int)schermo.bottom - 8);
-    phDisponibile = std::max(200 * dpi, (float)(lato == 1 ? schermo.bottom - y1 : y1 - schermo.top) - 12 * dpi);
+    phDisponibile = verticale() ? std::max(200 * dpi, float(schermo.bottom-schermo.top)-16*dpi)
+                                : std::max(200 * dpi, (float)(lato == 1 ? schermo.bottom - y1 : y1 - schermo.top) - 12 * dpi);
     preparaVista(tipo);
     PH = altezzaVista(tipo);
     phVis = PH; phVel = 0; tVista = -1; vistaPrima = P_NESSUNO; pRipreso = false; pFuocoAvuto = false;
@@ -126,6 +133,7 @@ inline auto Motore::apriPannello(int tipo) -> void {
     int x1 = std::clamp((int)ic.right + (int)std::round(PAD), xMin, xMax);
     if (lato == 2) x1 = ic.right + stacco + (int)PW;
     else if (lato == 3) x1 = ic.left - stacco;
+    if (verticale() && tipo == P_CONTROLLO) y1 = schermo.top + LONG(std::lround(8*dpi)) + (int)PH;
     rettPannello = lato == 1 ? RECT{x1 - (int)PW, y1, x1, y1 + (int)PH} : RECT{x1 - (int)PW, y1 - (int)PH, x1, y1};
     posDietro = posObj = 0; gira = false; davanti = true; chiudiAlle = -1;
     posizionaPannello(0);
@@ -164,6 +172,7 @@ inline auto Motore::altezzaVista(int tipo) const -> float {
     else if (tipo == P_APPUNTI) h = altezzaAppunti() + testa;
     else if (tipo == P_WIFI) h = altezzaWifi() + testa;
     else h = altezzaControllo();
+    if (tipo == P_CONTROLLO && verticale()) h = phDisponibile;
     return std::min(h, altezzaMassimaP());
 }
 
@@ -306,8 +315,8 @@ inline auto Motore::rigaLuminosita() const -> bool {
 inline auto Motore::righeControllo() const -> int { return (rigaLuminosita() ? 1 : 0) + (rigaBatteria() ? 1 : 0); }
 inline auto Motore::altezzaControllo() const -> float {
     const int righe = righeControllo();
-    if (!controlloCompatto()) return std::round((550 + 52 * righe) * dpi);
-    return std::round((460 + 48 * righe) * dpi);
+    if (!controlloCompatto()) return std::round(controlloNormale.altezza(righe) * dpi);
+    return std::round(controlloStretto.altezza(righe) * dpi);
 }
 
 inline auto Motore::nascondiPannello() -> void {
@@ -1198,16 +1207,18 @@ inline auto Motore::disegnaNotifiche(bool scuro, D2D1_COLOR_F ink) -> void {
 
 // "Centro di controllo": rete, Bluetooth, volume a capsula, uscita audio, scorciatoie
 inline auto Motore::disegnaControllo(bool scuro, D2D1_COLOR_F ink) -> void {
-    // schermi bassi (portatili 1280x720 al 125%...): versione compatta, stesse cose un po' piu' basse
+    // Schermi bassi usano una griglia compatta; il dock laterale distribuisce lo spazio libero fra le righe.
     const bool cp = controlloCompatto();
-    const float th = (cp ? 52 : 64) * dpi, tg = (cp ? 8 : 10) * dpi, sh = (cp ? 40 : 44) * dpi;
-    const float m = (cp ? 12 : 16) * dpi, larg = PW - 2 * (16 * dpi), mezzo = (larg - 10 * dpi) / 2;
+    const auto& misure = cp ? controlloStretto : controlloNormale;
+    const float th = misure.tessera * dpi, tg = misure.spazioRiga * dpi, sh = misure.cursore * dpi;
+    const float m = 12 * dpi, larg = PW - 2 * (16 * dpi), mezzo = (larg - 10 * dpi) / 2;
+    const float ex = verticale() ? std::max(0.0f, PH - altezzaControllo()) : 0.0f;
     const D2D1_COLOR_F tenue = {ink.r, ink.g, ink.b, ink.a * 0.58f};
     pennello->SetColor(ink);
     scrivi(testi::t(L"Impostazioni rapide", L"Quick settings"), fmtTitolo, {16*dpi, 5*dpi, PW-16*dpi, 29*dpi});
     pennello->SetColor(tenue);
     scrivi(testoDataLunga, fmtSotto, {17*dpi, 28*dpi, PW-16*dpi, 46*dpi});
-    float y = (cp ? 50.0f : 54.0f) * dpi;
+    float y = m + ex * 0.16f;
     // Wi-Fi: interruttore vero se c'e' la scheda; senza (PC col cavo) lo stato della rete, e il clic apre le impostazioni
     const int wf = sis.wifi, bt = sis.bluetooth;
     if (wf >= 0) piastrella({16 * dpi, y, 16 * dpi + mezzo, y + th}, A_RETE, wf == 1, L"Wi-Fi",
@@ -1251,7 +1262,7 @@ inline auto Motore::disegnaControllo(bool scuro, D2D1_COLOR_F ink) -> void {
     }
 
     // volume: capsula riempita di bianco come su iOS; si trascina, la rotella regola, l'altoparlante disattiva
-    y += th + (cp ? 10 : 14) * dpi;
+    y += th + 12 * dpi + ex * 0.24f;
     const D2D1_RECT_F rv = {16 * dpi, y, PW - 16 * dpi, y + sh};
     const float rr = sh / 2, v = (audioOk && !muto) ? volume : 0.0f;
     aggiungi(rv, A_VOLUME, 0);
@@ -1275,7 +1286,7 @@ inline auto Motore::disegnaControllo(bool scuro, D2D1_COLOR_F ink) -> void {
     // luminosita' del monitor (solo se si puo' regolare via DDC/CI)
     const int lum = sis.luminosita;
     if (rigaLuminosita()) {
-        y += sh + 8 * dpi;
+        y += sh + 6 * dpi;
         const D2D1_RECT_F rl = {16 * dpi, y, PW - 16 * dpi, y + sh};
         const float vl = lum / 100.0f;
         aggiungi(rl, A_LUMINOSITA, 0);
@@ -1295,7 +1306,7 @@ inline auto Motore::disegnaControllo(bool scuro, D2D1_COLOR_F ink) -> void {
     // batteria (portatili): carica, se si sta caricando e quanto manca. Riempita come il volume: verde in carica,
     // rossa sotto il 20% a batteria, bianca altrimenti. Il clic apre Alimentazione e batteria di Windows
     if (const sensori::Sensori& se = sensori::Sensori::io(); rigaBatteria()) {
-        y += sh + 8 * dpi;
+        y += sh + 6 * dpi;
         const D2D1_RECT_F rb = {16 * dpi, y, PW - 16 * dpi, y + sh};
         const float vb = std::clamp(se.batteria / 100.0f, 0.0f, 1.0f), riempito = larg * vb;
         aggiungi(rb, A_ENERGIA, 0);
@@ -1361,22 +1372,33 @@ inline auto Motore::disegnaControllo(bool scuro, D2D1_COLOR_F ink) -> void {
     }
 
     // uscita audio
-    y += sh + (cp ? 4 : 8) * dpi;
-    const D2D1_RECT_F ru = {8 * dpi, y, PW - 8 * dpi, y + 36 * dpi};
+    y += sh + 6 * dpi + ex * 0.22f;
+    const D2D1_RECT_F ru = {8 * dpi, y, PW * .52f, y + 32 * dpi};
     evidenzia(aggiungi(ru, A_AUDIO, 0), ru, scuro, 6 * dpi);
     pennello->SetColor({ink.r, ink.g, ink.b, ink.a * 0.62f});
-    scrivi(testi::t(L"Uscita", L"Output"), fmtSotto, {16 * dpi, y, 76 * dpi, y + 36 * dpi});
+    scrivi(testi::t(L"Uscita", L"Output"), fmtSotto, {16 * dpi, y, 76 * dpi, y + 32 * dpi});
     pennello->SetColor(ink);
-    scrivi(nomeUscita.empty() ? std::wstring(testi::t(L"Nessun dispositivo", L"No device")) : nomeUscita, fmtVoce, {68 * dpi, y, PW - 36 * dpi, y + 36 * dpi});
-    chevronDestra(PW - 20 * dpi, y + 18 * dpi);
+    scrivi(nomeUscita.empty() ? std::wstring(testi::t(L"Nessun dispositivo", L"No device")) : nomeUscita, fmtVoce, {56 * dpi, y, ru.right - 24 * dpi, ru.bottom});
+    chevronDestra(ru.right - 12 * dpi, y + 16 * dpi);
+    const D2D1_RECT_F re = {ru.right + 6*dpi, y, PW - 16*dpi, ru.bottom};
+    const bool risparmio = risparmioEnergiaAttivo();
+    pennello->SetColor(risparmio ? D2D1::ColorF(.1f,.65f,.32f,.30f) :
+                      D2D1::ColorF(ink.r,ink.g,ink.b,.08f));
+    dc->FillRoundedRectangle({re,8*dpi,8*dpi},pennello);
+    evidenzia(aggiungi(re, A_RISPARMIO, 0),re,scuro,8*dpi);
+    const auto testoEnergia = risparmio ? L"Risparmio energia ✓" : L"Risparmio energia";
+    const auto testoEnergy = risparmio ? L"Energy saver ✓" : L"Energy saver";
+    pennello->SetColor(ink);
+    scrivi(testi::t(testoEnergia,testoEnergy),fmtNome,re);
 
     // scorciatoie tonde
-    y += 36 * dpi + (cp ? 8 : 16) * dpi;
+    y += 32 * dpi + 10 * dpi + ex * 0.22f;
     const wchar_t* nomi[4] = {testi::t(L"Widget", L"Widget"), testi::t(L"In background", L"In background"), testi::t(L"Notifiche", L"Notifications"), testi::t(L"Appunti", L"Clipboard")};
     const Azione az[4] = {A_WIDGET, A_SFONDO, A_NOTIFICHE, A_APPUNTI};
+    const float mezzaCella = larg / 8;
     for (int i = 0; i < 4; i++) {
-        const float rc = (cp ? 22 : 26) * dpi, cx = 16 * dpi + larg * (i + 0.5f) / 4, cy = y + rc;
-        const D2D1_RECT_F r = {cx - 36 * dpi, y - 4 * dpi, cx + 36 * dpi, y + 76 * dpi};
+        const float rc = misure.raggioScorciatoia * dpi, cx = 16 * dpi + larg * (i + 0.5f) / 4, cy = y + rc;
+        const D2D1_RECT_F r = {cx - mezzaCella + 4 * dpi, y - 4 * dpi, cx + mezzaCella - 4 * dpi, cy + rc + 22 * dpi};
         const int e = aggiungi(r, az[i], 0);
         const double h = evidenzia(e, {0, 0, 0, 0}, scuro, 0);   // solo il valore: l'evidenziazione e' il cerchio
         const float s = (e == pPremuto) ? 0.9f : 1.0f;
@@ -1385,7 +1407,8 @@ inline auto Motore::disegnaControllo(bool scuro, D2D1_COLOR_F ink) -> void {
         pennello->SetColor(ink);
         if (i == 0) simboloWidget(cx, cy); else if (i == 1) simboloFreccia(cx, cy); else if (i == 2) simboloCampana(cx, cy); else simboloAppunti(cx, cy);
         pennello->SetColor({ink.r, ink.g, ink.b, ink.a * 0.75f});
-        scrivi(nomi[i], fmtNome, {cx - 40 * dpi, cy + rc + 4 * dpi, cx + 40 * dpi, cy + rc + 22 * dpi});
+        // (il nome usa tutta la cella, senza il margine della zona: "In background" finiva coi puntini)
+        scrivi(nomi[i], fmtNome, {cx - mezzaCella, cy + rc + 4 * dpi, cx + mezzaCella, r.bottom});
     }
 }
 
@@ -1853,11 +1876,11 @@ inline auto Motore::simboloEnergia(float cx, float cy) -> void {
 }
 
 inline auto Motore::simboloIngranaggio(float cx, float cy) -> void {
-    dc->DrawEllipse({{cx, cy}, 5.6f * dpi, 5.6f * dpi}, pennello, 2.2f * dpi);
-    dc->DrawEllipse({{cx, cy}, 2.0f * dpi, 2.0f * dpi}, pennello, 1.4f * dpi);
-    for (int i = 0; i < 8; i++) {
-        const float a = i * (float)M_PI / 4 + (float)M_PI / 8, c = std::cos(a), s = std::sin(a);
-        linea(c * 6.6f, s * 6.6f, c * 8.6f, s * 8.6f, cx, cy, 2.6f);
+    dc->DrawEllipse({{cx, cy}, 3.15f * dpi, 3.15f * dpi}, pennello, 1.9f * dpi);
+    for (int i = 0; i < 6; ++i) {
+        const float a = (i + .5f) * float(M_PI) / 3;
+        const float x = std::cos(a), y = std::sin(a);
+        linea(x * 3.55f, y * 3.55f, x * 4.95f, y * 4.95f, cx, cy, 1.65f);
     }
 }
 
@@ -2159,7 +2182,7 @@ inline auto Motore::aggiornaTemaVetri() -> void {
     BOOL s = coloreAuto ? temaScuro(true) : fondoScuro;
     for (HWND v : {vetro, vetroStato, vetroPannello, altra.vetroPannello, vetroLauncher}) if (v) {
         DwmSetWindowAttribute(v, DWMWA_USE_IMMERSIVE_DARK_MODE, &s, sizeof(s));
-        vetro::applicaEffetto(v, materialeVetro);
+        vetro::applicaEffetto(v, 3); // Preserve default acrylic surfaces without a Dock Effect setting.
     }
     dirty = true; pDirty = true; altra.pDirty = true; lDirty = true;
 }
@@ -2312,6 +2335,10 @@ inline auto Motore::eseguiPannello(const Elemento& e) -> void {
         }
         case A_SCHERMO:      chiudiPannello(); apriPagina(L"ms-settings:display"); break;
         case A_ENERGIA:      chiudiPannello(); apriPagina(L"ms-settings:powersleep"); break;
+        case A_RISPARMIO:
+            if (!sistema::Sistema::cambiaRisparmioEnergia(!risparmioEnergiaAttivo()))
+                scrivi("risparmio energia: comando diretto non disponibile");
+            break;
         case A_IMPOSTAZIONI: chiudiPannello(); apriPagina(L"ms-settings:"); break;
         case A_NOTIFICA:
             // come toccare una notifica: si apre l'app e la notifica se ne va
