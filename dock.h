@@ -1558,11 +1558,20 @@ private:
     float presa = 0.5f;              // dove la si e' presa, 0..1 della larghezza dell'icona
     std::vector<std::wstring> ordineFissate;   // collegamenti delle app aggiunte, nell'ordine scelto (vuoto: quello di Windows)
     RECT rettVetro{}, rettVetroStato{}, regioneDock{}, regioneIsola{}, regioneEtichetta{};
-    // Panel glass morphing remains disabled in this selected port; keep neutral state for shared helper paths.
-    bool centroDalDock = false, launcherDalDock = false;
     RECT baseVetroCentro{}, metaVetroCentro{};
     UINT larghezzaSuperficieCentro = 0;
-    void applicaVetroCentro() {}
+    double aperturaVetroCentro = 0;
+    bool centroDalDock = false, launcherDalDock = false;
+    // La superficie composta segue il dock e si allarga fino al pannello quando il centro si apre.
+    void applicaVetroCentro() {
+        if (IsRectEmpty(&baseVetroCentro)) return;
+        RECT meta = baseVetroCentro;
+        if (centroDalDock || launcherDalDock) UnionRect(&meta, &baseVetroCentro, &metaVetroCentro);
+        auto passo = [&](LONG a, LONG b) { return LONG(std::lround(a + (b - a) * aperturaVetroCentro)); };
+        const RECT& b = baseVetroCentro;
+        aggiornaVetroSchermo(vetro, rettVetro, {passo(b.left, meta.left), passo(b.top, meta.top),
+                                                passo(b.right, meta.right), passo(b.bottom, meta.bottom)});
+    }
     D2D1_RECT_F rettEtichetta{};
     // etichetta (una sola, per il dock o per l'isola di stato)
     double etichettaAlfa = 0; std::wstring etichettaTesto; float etichettaCx = 0, etichettaTop = 0;
@@ -2969,7 +2978,14 @@ private:
             posizionaPresa(fis({fondoL-2*dpi,cima-2*dpi,fondoR+2*dpi,fondoB+2*dpi}));
         }
         piano();
-        // The separate Dock-to-panel glass morph is intentionally not enabled in this port.
+        baseVetroCentro = aSchermo({fondoL, fondoT, fondoR, fondoB});
+        if (centroDalDock && !verticale()) {
+            const int slot = slotCorrente;
+            usa(0);
+            allineaPannelloAlDock();
+            usa(slot);
+        }
+        applicaVetroCentro();
         zonaDockL = fondoL; zonaDockR = fondoR;
 
         // icone (la trascinata per ultima, sopra le altre)
@@ -3918,9 +3934,13 @@ private:
     // di una finestra). Solo il vetro dello stato e' nascosto cosi' e rimesso quando rientra.
     static constexpr const wchar_t* VETRO_FUORI = L"FluidWin.VetroFuori";
     void aggiornaVetro(HWND h, RECT& ultimo, float l, float t, float r, float b) {
-        const RECT pieno = aSchermo({l, t, r, b});   // (sul lato del dock)
+        if (!h) return;
+        aggiornaVetroSchermo(h, ultimo, aSchermo({l, t, r, b}));
+    }
+    void aggiornaVetroSchermo(HWND h, RECT& ultimo, const RECT& pieno) {
+        if (!h) return;
         RECT nuovo{};
-        // (sotto i 16 px Windows lo allarga alla sua misura minima, 14 px misurati, verso l'altro schermo: nascosto)
+        // Il vetro resta confinato allo schermo del dock: mai lasciare una striscia sul monitor vicino.
         if (!IntersectRect(&nuovo, &pieno, &schermo) || nuovo.right - nuovo.left < 16 || nuovo.bottom - nuovo.top < 16) {
             ultimo = {};
             if (IsWindowVisible(h)) {
@@ -3931,10 +3951,12 @@ private:
         }
         if (h == vetro && vetroComposto &&
             !sfondoDock.imposta((float)sfocatura, saturazione / 100.0f, dpi, RAGGIO,
-                               pieno.right - pieno.left, pieno.bottom - pieno.top, pieno.left - nuovo.left, pieno.top - nuovo.top)) {
+                               pieno.right - pieno.left, pieno.bottom - pieno.top,
+                               pieno.left - nuovo.left, pieno.top - nuovo.top)) {
             scrivi("vetro del dock: aggiornamento composizione fallito, uso acrilico di Windows");
             const bool daMostrare = IsWindowVisible(h) || GetPropW(h, VETRO_FUORI);
-            sfondoDock.chiudi(); vetroComposto = false;
+            sfondoDock.chiudi();
+            vetroComposto = false;
             HWND acrilico = creaVetro(GetModuleHandleW(nullptr));
             if (acrilico) {
                 DestroyWindow(h);
@@ -3946,8 +3968,10 @@ private:
             }
         }
         if (h == vetro && vetroComposto) {
-            const auto tinta = !coloreAuto ? coloreFondo : temaScuro() ? D2D1::ColorF(.12f,.12f,.14f) : D2D1::ColorF(1,1,1);
-            sfondoDock.tintaCentro(false, tinta, opacita / 100.f, pieno.right-pieno.left, pieno.bottom-pieno.top);
+            const auto tinta = !coloreAuto ? coloreFondo :
+                temaScuro() ? D2D1::ColorF(.12f, .12f, .14f) : D2D1::ColorF(1, 1, 1);
+            sfondoDock.tintaCentro(centroDalDock || launcherDalDock, tinta, opacita / 100.f,
+                                   pieno.right - pieno.left, pieno.bottom - pieno.top);
         }
         const bool rimetti = GetPropW(h, VETRO_FUORI) && attivo && !nascostoSchermoIntero;
         if (!EqualRect(&nuovo, &ultimo) || rimetti) {
@@ -3955,7 +3979,7 @@ private:
             SetWindowPos(h, icone, nuovo.left, nuovo.top, nuovo.right - nuovo.left, nuovo.bottom - nuovo.top,
                          SWP_NOACTIVATE | SWP_NOREDRAW | (rimetti ? SWP_SHOWWINDOW : 0));
             if (rimetti) RemovePropW(h, VETRO_FUORI);
-            vetroDaRiposizionare = true;   // al prossimo timer si rimette in ordine anche la finestra delle icone
+            vetroDaRiposizionare = true;
         }
     }
 
