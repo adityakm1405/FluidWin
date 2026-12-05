@@ -1434,6 +1434,7 @@ private:
         }
         if (pannello) KillTimer(pannello, TIMER_TRAY_MENU);
         if (altra.pannello) KillTimer(altra.pannello, TIMER_TRAY_MENU);
+        riordinaZOrderPannello();
     }
 
     // app lanciate dal dock e non ancora comparse (per il genio d'apertura)
@@ -2736,7 +2737,68 @@ private:
         dc->SetTransform(D2D1::Matrix3x2F::Scale(s, s, {cx, cy}) * D2D1::Matrix3x2F::Translation(p.x - cx, p.y - cy));
     }
     void piano() { dc->SetTransform(base()); }
-    void posizionaFinestra() { const POINT o = origine(); SetWindowPos(icone, HWND_TOPMOST, o.x, o.y, finW(), finH(), SWP_NOACTIVATE); }
+
+    // Keep the native tray menu, Control Center, Dock tooltip and Dock glass in
+    // a deterministic Z-order. The Dock icon HWND also paints the tooltip, so
+    // that HWND must sit above the Control Center only while the tooltip fades in.
+    void riordinaZOrderPannello() {
+        const UINT f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                       SWP_NOOWNERZORDER | SWP_NOREDRAW;
+        const int slot = slotCorrente;
+        usa(0);
+
+        const bool pannelloVisibile = pannello && pannelloTipo != P_NESSUNO &&
+                                      davanti && IsWindowVisible(pannello);
+        const bool menuVisibile = pannelloVisibile && trayMenuAperto &&
+                                  trayMenuPopup && IsWindowVisible(trayMenuPopup);
+        const bool tooltipSopra = pannelloVisibile && !menuVisibile &&
+                                  etichettaAlfa > 0.01 && icone && IsWindowVisible(icone);
+        const bool vetroPannelloVisibile = vetroPannello && vetroPannello != pannello &&
+                                           IsWindowVisible(vetroPannello);
+
+        if (menuVisibile) {
+            // Native app menu first, then Control Center, its glass, Dock icons,
+            // and finally the Dock glass. Do not let the always-on-top Dock
+            // windows cover the application's context menu.
+            SetWindowPos(trayMenuPopup, HWND_TOPMOST, 0, 0, 0, 0, f);
+            SetWindowPos(pannello, trayMenuPopup, 0, 0, 0, 0, f);
+            if (vetroPannelloVisibile)
+                SetWindowPos(vetroPannello, pannello, 0, 0, 0, 0, f);
+            SetWindowPos(icone, vetroPannelloVisibile ? vetroPannello : pannello,
+                         0, 0, 0, 0, f);
+        } else if (tooltipSopra) {
+            // The tooltip is painted inside the Dock icon window. Put that
+            // surface above the Control Center only for the tooltip's lifetime.
+            SetWindowPos(icone, HWND_TOPMOST, 0, 0, 0, 0, f);
+            SetWindowPos(pannello, icone, 0, 0, 0, 0, f);
+            if (vetroPannelloVisibile)
+                SetWindowPos(vetroPannello, pannello, 0, 0, 0, 0, f);
+        } else if (pannelloVisibile) {
+            // Normal state: Control Center above its glass, Dock icons and Dock glass.
+            SetWindowPos(pannello, HWND_TOPMOST, 0, 0, 0, 0, f);
+            if (vetroPannelloVisibile)
+                SetWindowPos(vetroPannello, pannello, 0, 0, 0, 0, f);
+            SetWindowPos(icone, vetroPannelloVisibile ? vetroPannello : pannello,
+                         0, 0, 0, 0, f);
+        } else {
+            SetWindowPos(icone, HWND_TOPMOST, 0, 0, 0, 0, f);
+        }
+
+        HWND afterDockGlass = icone;
+        if (tooltipSopra && vetroPannelloVisibile)
+            afterDockGlass = vetroPannello;
+        for (HWND v : {vetro, vetroStato}) {
+            if (v && v != icone && v != vetroPannello && IsWindow(v))
+                SetWindowPos(v, afterDockGlass, 0, 0, 0, 0, f);
+        }
+        usa(slot);
+    }
+
+    void posizionaFinestra() {
+        const POINT o = origine();
+        SetWindowPos(icone, HWND_TOPMOST, o.x, o.y, finW(), finH(), SWP_NOACTIVATE);
+        riordinaZOrderPannello();
+    }
     // il punto p dello schermo e' sul bordo del dock (o oltre, verso l'esterno) dello schermo r?
     bool sulBordo(POINT p, const RECT& r) const {
         switch (lato) {
@@ -3512,9 +3574,11 @@ private:
             etichettaCx = (rettStato[statoSopra].left + rettStato[statoSopra].right) / 2; etichettaTop = isola.top - 10 * dpi;
             etichettaVoluta = true;
         }
+        const bool etichettaPrimaVisibile = etichettaAlfa > 0.01;
         const double et = verso(etichettaAlfa, etichettaVoluta ? 1.0 : 0.0, 0.025);
         if (et != etichettaAlfa) movimento = true;
         etichettaAlfa = et;
+        if (etichettaPrimaVisibile != (etichettaAlfa > 0.01)) riordinaZOrderPannello();
         if (etichettaAlfa > 0.01 && !etichettaTesto.empty()) disegnaEtichetta(scuro);
         dc->SetTransform(D2D1::Matrix3x2F::Identity());   // (lo stesso contesto disegna launcher e pannelli: senza il giro del lato)
         if (muoveDock) animaPresa(t);
@@ -4351,21 +4415,16 @@ private:
 
     void posizionaVetri() {
         vetroDaRiposizionare = false;
-        SetWindowPos(icone, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        for (HWND v : {vetro, vetroStato}) SetWindowPos(v, icone, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(icone, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
+        for (HWND v : {vetro, vetroStato})
+            if (v && IsWindow(v))
+                SetWindowPos(v, icone, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
 
-        // Reassert the attached Control Center above the dock after glass maintenance.
-        // aggiornaVetroSchermo/posizionaVetri reorder the dock HWNDs; without this, the
-        // dock window can cover the panel until WM_MOUSEMOVE redraws and raises it again.
-        const int slot = slotCorrente;
-        usa(0);
-        if (centroDalDock && pannello && pannelloTipo != P_NESSUNO &&
-            davanti && IsWindowVisible(pannello)) {
-            const HWND after = trayMenuAperto && trayMenuPopup ? trayMenuPopup : HWND_TOPMOST;
-            SetWindowPos(pannello, after, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-        }
-        usa(slot);
+        // Glass maintenance can change the relative order of all Dock windows.
+        // Re-apply the menu/tooltip/Control Center layering after each reposition.
+        riordinaZOrderPannello();
     }
 
     // ---- launcher: tutte le app, con la ricerca (tasto Win o icona "App" del dock) ----

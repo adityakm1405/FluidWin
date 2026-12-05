@@ -385,9 +385,18 @@ inline auto Motore::posizionaPannello(double k) -> void {
         allineaPannelloAlDock();
         const RECT r = rettPannello;
         aperturaVetroCentro = k;
-        const HWND after = trayMenuAperto && trayMenuPopup ? trayMenuPopup : HWND_TOPMOST;
+        const bool menuVisibile = trayMenuAperto && trayMenuPopup && IsWindowVisible(trayMenuPopup);
+        const bool tooltipVisibile = !menuVisibile && etichettaAlfa > 0.01 &&
+                                     icone && IsWindowVisible(icone);
+        if (menuVisibile)
+            SetWindowPos(trayMenuPopup, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW);
+        const HWND after = menuVisibile ? trayMenuPopup : tooltipVisibile ? icone : HWND_TOPMOST;
         SetWindowPos(pannello, after, r.left, r.top, r.right - r.left, r.bottom - r.top,
-                     SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                     SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW);
+        if (vetroPannello && vetroPannello != pannello && IsWindowVisible(vetroPannello))
+            SetWindowPos(vetroPannello, pannello, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW);
 
         // Read back the actual panel bounds after positioning. This keeps the join line
         // on the precise Control Center top/bottom edge throughout its height animation.
@@ -428,7 +437,18 @@ inline auto Motore::posizionaPannello(double k) -> void {
     if (gira) tx += -(float)(pw * 0.62 * std::sin(M_PI * posDietro));
     alfa *= 1 - 0.18 * pd;
     const int x = r.left + (int)std::lround(tx);
-    SetWindowPos(pannello, nullptr, x, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOZORDER);
+    const bool menuVisibile = trayMenuAperto && trayMenuPopup && IsWindowVisible(trayMenuPopup);
+    const bool tooltipVisibile = !menuVisibile && etichettaAlfa > 0.01 &&
+                                 icone && IsWindowVisible(icone);
+    if (menuVisibile)
+        SetWindowPos(trayMenuPopup, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW);
+    const HWND after = menuVisibile ? trayMenuPopup : tooltipVisibile ? icone : HWND_TOPMOST;
+    SetWindowPos(pannello, after, x, r.top, r.right - r.left, r.bottom - r.top,
+                 SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW);
+    if (vetroPannello && vetroPannello != pannello && IsWindowVisible(vetroPannello))
+        SetWindowPos(vetroPannello, pannello, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW);
     visualP->SetTransform(m);
     const D2D1_POINT_2F a = m.TransformPoint({0, 0}), b = m.TransformPoint({pw, ph});
     const int bx = x + (int)std::lround(a.x), by = r.top + (int)std::lround(a.y);
@@ -2592,13 +2612,9 @@ inline LRESULT CALLBACK Motore::procPannello(HWND h, UINT m, WPARAM w, LPARAM l)
                     d->trayMenuLastPopupAt = d->adesso();
                     if (popup != d->trayMenuPopup) {
                         d->trayMenuPopup = popup;
-                        // Z-order: native app menu, Control Center, its glass, then dock.
-                        if (d->vetroPannello && IsWindowVisible(d->vetroPannello))
-                            SetWindowPos(d->vetroPannello, popup, 0, 0, 0, 0,
-                                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-                        if (d->pannello && IsWindowVisible(d->pannello))
-                            SetWindowPos(d->pannello, popup, 0, 0, 0, 0,
-                                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                        // Promote the native app menu and place every FluidWin
+                        // surface beneath it in one consistent order.
+                        d->riordinaZOrderPannello();
                     }
                 }
 
