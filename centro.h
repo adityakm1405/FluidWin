@@ -1023,12 +1023,12 @@ inline auto Motore::disegnaMixer(bool scuro, D2D1_COLOR_F ink) -> void {
     chevronDestra(PW - m - 4 * dpi, (rp.top + rp.bottom) / 2);
 }
 
-// "App in background": icone di notifica delle app in esecuzione, in una griglia come su iOS
+// "App in background": icone compatte, come nella barra delle notifiche di Windows
 inline auto Motore::disegnaSfondo(bool scuro, D2D1_COLOR_F ink) -> void {
     const float m = 16 * dpi;
     pennello->SetColor(ink);
-    // (il titolo e' nella testata della vista)
-    const float tw = (PW - 2 * m) / 4, th = 86 * dpi, top = 10 * dpi;
+    // Griglia compatta a quattro colonne: l'icona e' piccola, il nome resta leggibile sotto.
+    const float tw = (PW - 2 * m) / 4, th = 70 * dpi, top = 8 * dpi;
     if (appSfondo.empty()) {
         pennello->SetColor({ink.r, ink.g, ink.b, ink.a * 0.6f});
         scrivi(testi::t(L"Nessuna app in background", L"No apps in the background"), fmtSotto, {m, top, PW - m, top + 40 * dpi});
@@ -1038,18 +1038,27 @@ inline auto Motore::disegnaSfondo(bool scuro, D2D1_COLOR_F ink) -> void {
         const D2D1_RECT_F r = {x + 2 * dpi, y, x + tw - 2 * dpi, y + th - 6 * dpi};
         const int e = aggiungi(r, A_APP, (int)i);
         evidenzia(e, r, scuro, 6 * dpi);
-        const float s = (e == pPremuto) ? 0.9f : 1.0f;   // si "schiaccia" alla pressione
-        const float cx = (r.left + r.right) / 2, cy = r.top + 30 * dpi, l = 22 * dpi * s;
-        if (appSfondo[i].icona) dc->DrawBitmap(appSfondo[i].icona, D2D1::RectF(cx - l, cy - l, cx + l, cy + l), 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
-        else { pennello->SetColor(D2D1::ColorF(0.5f, 0.5f, 0.55f, 0.9f)); dc->FillRoundedRectangle({{cx - l, cy - l, cx + l, cy + l}, 10 * dpi, 10 * dpi}, pennello); }
+        const float s = (e == pPremuto) ? 0.9f : 1.0f;
+        const float cx = (r.left + r.right) / 2, cy = r.top + 21 * dpi, l = 14 * dpi * s;
+        if (appSfondo[i].icona) {
+            const D2D1_SIZE_U px = appSfondo[i].icona->GetPixelSize();
+            const float iw = (float)std::max(1u, px.width), ih = (float)std::max(1u, px.height);
+            const float k = std::min((2 * l) / iw, (2 * l) / ih);
+            const float dw = iw * k, dh = ih * k;
+            dc->DrawBitmap(appSfondo[i].icona, D2D1::RectF(cx - dw / 2, cy - dh / 2, cx + dw / 2, cy + dh / 2),
+                           1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        } else {
+            pennello->SetColor(D2D1::ColorF(0.5f, 0.5f, 0.55f, 0.9f));
+            dc->FillRoundedRectangle({{cx - l, cy - l, cx + l, cy + l}, 7 * dpi, 7 * dpi}, pennello);
+        }
         pennello->SetColor(ink);
-        scrivi(appSfondo[i].nome, fmtNome, {r.left + 3 * dpi, cy + 26 * dpi, r.right - 3 * dpi, cy + 44 * dpi});
+        scrivi(appSfondo[i].nome, fmtNome, {r.left + 3 * dpi, cy + 18 * dpi, r.right - 3 * dpi, cy + 38 * dpi});
     }
-    // piede: il pannello di Windows, per i menu col tasto destro delle singole app
-    const float py = PH - 46 * dpi;
+    // Piede: apre il pannello nativo di Windows per le opzioni aggiuntive.
+    const float py = PH - 44 * dpi;
     pennello->SetColor(D2D1::ColorF(scuro ? 1.f : 0.f, scuro ? 1.f : 0.f, scuro ? 1.f : 0.f, 0.10f));
     dc->DrawLine({m, py}, {PW - m, py}, pennello, 1.0f);
-    const D2D1_RECT_F rp = {m - 8 * dpi, py + 6 * dpi, PW - m + 8 * dpi, PH - 8 * dpi};
+    const D2D1_RECT_F rp = {m - 8 * dpi, py + 5 * dpi, PW - m + 8 * dpi, PH - 7 * dpi};
     evidenzia(aggiungi(rp, A_TUTTE, 0), rp, scuro, 6 * dpi);
     pennello->SetColor(ink);
     scrivi(testi::t(L"Pannello di Windows", L"Windows panel"), fmtVoce, {m, rp.top, PW - m - 20 * dpi, rp.bottom});
@@ -2019,8 +2028,38 @@ inline auto Motore::bitmapDaPng(const BYTE* d, DWORD n) -> ID2D1Bitmap* {
     if (SUCCEEDED(f->CreateStream(&s)) && SUCCEEDED(s->InitializeFromMemory((BYTE*)d, n)) &&
         SUCCEEDED(f->CreateDecoderFromStream(s, nullptr, WICDecodeMetadataCacheOnLoad, &dec)) && SUCCEEDED(dec->GetFrame(0, &fr)) &&
         SUCCEEDED(f->CreateFormatConverter(&cv)) &&
-        SUCCEEDED(cv->Initialize(fr, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)))
-        dc->CreateBitmapFromWicBitmap(cv, (const D2D1_BITMAP_PROPERTIES1*)nullptr, &out);
+        SUCCEEDED(cv->Initialize(fr, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) {
+        // Istantanea dell'icona della barra: elimina la trasparenza esterna, che puo' cambiare molto
+        // la dimensione apparente fra app diverse (senza tagliare il disegno vero).
+        UINT w = 0, h = 0;
+        if (SUCCEEDED(cv->GetSize(&w, &h)) && w && h && w <= 1024 && h <= 1024) {
+            std::vector<BYTE> px((size_t)w * h * 4);
+            if (SUCCEEDED(cv->CopyPixels(nullptr, w * 4, (UINT)px.size(), px.data()))) {
+                UINT x0 = w, y0 = h, x1 = 0, y1 = 0;
+                bool trovato = false;
+                for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
+                    if (px[((size_t)y * w + x) * 4 + 3] <= 12) continue;
+                    trovato = true;
+                    x0 = std::min(x0, x); y0 = std::min(y0, y);
+                    x1 = std::max(x1, x); y1 = std::max(y1, y);
+                }
+                if (trovato) {
+                    const UINT pxX = std::max(1u, w / 32), pxY = std::max(1u, h / 32);
+                    x0 = x0 > pxX ? x0 - pxX : 0; y0 = y0 > pxY ? y0 - pxY : 0;
+                    x1 = std::min(w - 1, x1 + pxX); y1 = std::min(h - 1, y1 + pxY);
+                    const UINT cw = x1 - x0 + 1, ch = y1 - y0 + 1;
+                    std::vector<BYTE> ritaglio((size_t)cw * ch * 4);
+                    for (UINT y = 0; y < ch; ++y)
+                        memcpy(ritaglio.data() + (size_t)y * cw * 4, px.data() + ((size_t)(y + y0) * w + x0) * 4, (size_t)cw * 4);
+                    const D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+                        D2D1_BITMAP_OPTIONS_NONE,
+                        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+                    dc->CreateBitmap(D2D1::SizeU(cw, ch), ritaglio.data(), cw * 4, &bp, &out);
+                }
+            }
+        }
+        if (!out) dc->CreateBitmapFromWicBitmap(cv, (const D2D1_BITMAP_PROPERTIES1*)nullptr, &out);
+    }
     for (IUnknown* u : std::initializer_list<IUnknown*>{cv, fr, dec, s, f}) if (u) u->Release();
     return out;
 }
@@ -2163,7 +2202,13 @@ inline auto Motore::leggiAppSfondo() -> void {
     auto ris = std::make_shared<std::vector<AppSfondo>>();
     inSottofondo([ris] { *ris = elencaAppSfondo(); }, [this, ris] {
         lavoroSfondo = false;
-        for (auto& a : *ris) a.icona = iconaSfondo(a.exe, nullptr, a.chiaveReg.c_str());
+        for (auto& a : *ris) {
+            // Preferisci l'icona effettiva salvata da Windows per la barra delle notifiche;
+            // l'icona generica dell'eseguibile resta solo come ripiego.
+            chiaviSfondo[a.exe] = a.chiaveReg;
+            a.icona = fotoIconaSfondo(a.exe);
+            if (!a.icona) a.icona = iconaSfondo(a.exe, nullptr, a.chiaveReg.c_str());
+        }
         appSfondo = std::move(*ris);
         // pannello aperto: si allunga o si accorcia con le righe di icone (il bordo in basso resta fermo)
         const int s = slotCorrente;
@@ -2179,9 +2224,9 @@ inline auto Motore::leggiAppSfondo() -> void {
 
 inline auto Motore::altezzaSfondo() const -> float {
     // righe di app: quante ce ne sono (massimo 6) e quante ne entrano nello spazio sopra l'isola
-    const int entrano = std::max(1, (int)((altezzaMassimaP() / dpi - TESTA - 10 - 52) / 86));
+    const int entrano = std::max(1, (int)((altezzaMassimaP() / dpi - TESTA - 8 - 50) / 70));
     const int righe = std::max(1, std::min({(int)std::min<size_t>(6, (appSfondo.size() + 3) / 4), entrano}));
-    return std::round((10 + righe * 86 + 52) * dpi);
+    return std::round((8 + righe * 70 + 50) * dpi);
 }
 
 inline auto Motore::elencaAppSfondo() -> std::vector<AppSfondo> {
