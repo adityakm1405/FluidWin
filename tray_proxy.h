@@ -3,40 +3,42 @@
 #define FLUIDWIN_TRAY_PROXY_H
 
 #include <windows.h>
+#include <shellapi.h>
 #include <UIAutomation.h>
+#include <tlhelp32.h>
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <functional>
-#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace dock::trayproxy {
 
-// Set while Explorer's taskbar/overflow UI is temporarily exposed.
-// FluidWin can use this to avoid racing its own taskbar-hiding operations.
 inline std::atomic<bool> scanning{false};
 
 struct Icon {
     std::wstring name;
-    std::wstring className;
-    std::wstring automationId;
+    std::wstring tooltip;
+    std::wstring executable;
+    std::wstring registryKey;
+    GUID guid = GUID_NULL;
+    UINT uid = 0;
+    HWND owner = nullptr;
     RECT bounds{};
-    bool overflow = false;
-    int controlType = 0;
+    bool hasGuid = false;
+    bool hasUid = false;
+    bool overflow = true;
+    int overflowIndex = -1;
 };
 
 struct Result {
-    HRESULT coInit = E_FAIL;
-    HRESULT create = E_FAIL;
-    HRESULT root = E_FAIL;
-    HRESULT condition = E_FAIL;
-    ULONG taskbars = 0;
-    ULONG madeVisible = 0;
-    ULONG userAreaButtons = 0;
-    ULONG systemAreaButtons = 0;
-    ULONG overflowAreaButtons = 0;
-    ULONG iconsFound = 0;
+    ULONG registryEntries = 0;
+    ULONG shellValidated = 0;
+    ULONG rejectedStale = 0;
+    ULONG guidEntries = 0;
+    ULONG uidEntries = 0;
     std::vector<Icon> icons;
     std::wstring diagnostic1;
     std::wstring diagnostic2;
@@ -59,16 +61,236 @@ inline void publishDiagnostic(const std::wstring& a, const std::wstring& b) {
     lastDiagnostic2 = b;
 }
 
-inline void revealTaskbars(std::vector<std::pair<HWND, bool>>& windows, ULONG* found = nullptr,
-                           ULONG* shown = nullptr) {
+inline bool readString(HKEY key, const wchar_t* valueName, std::wstring& out) {
+    out.clear();
+    DWORD type = 0, bytes = 0;
+    if (RegQueryValueExW(key, valueName, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS ||
+        (type != REG_SZ && type != REG_EXPAND_SZ) || bytes < sizeof(wchar_t)) return false;
+    std::vector<wchar_t> buffer(bytes / sizeof(wchar_t) + 2, L'\0');
+    if (RegQueryValueExW(key, valueName, nullptr, &type, (LPBYTE)buffer.data(), &bytes) != ERROR_SUCCESS) return false;
+    out.assign(buffer.data());
+    if (type == REG_EXPAND_SZ && !out.empty()) {
+        const DWORD needed = ExpandEnvironmentStringsW(out.c_str(), nullptr, 0);
+        if (needed > 1 && needed < 32768) {
+            std::vector<wchar_t> expanded(needed, L'\0');
+            if (ExpandEnvironmentStringsW(out.c_str(), expanded.data(), needed)) out.assign(expanded.data());
+        }
+    }
+    return !out.empty();
+}
+
+inline bool readNumber(HKEY key, const wchar_t* valueName, ULONGLONG& out) {
+    out = 0;
+    DWORD type = 0, bytes = sizeof(out);
+    if (RegQueryValueExW(key, valueName, nullptr, &type, (LPBYTE)&out, &bytes) == ERROR_SUCCESS) {
+        if (type == REG_QWORD && bytes >= sizeof(ULONGLONG)) return true;
+        if (type == REG_DWORD && bytes >= sizeof(DWORD)) return true;
+        if (type == REG_BINARY && (bytes == sizeof(DWORD) || bytes == sizeof(ULONGLONG))) return true;
+    }
+    out = 0;
+    return false;
+}
+
+inline std::vector<std::wstring> orderedRegistryKeys(HKEY root) {
+    std::vector<std::wstring> keys;
+    DWORD type = 0, bytes = 0;
+    if (RegQueryValueExW(root, L"UIOrderList", nullptr, &type, nullptr, &bytes) == ERROR_SUCCESS &&
+        type == REG_BINARY && bytes >= sizeof(ULONGLONG) && bytes <= 1024 * 1024) {
+        std::vector<BYTE> data(bytes);
+        if (RegQueryValueExW(root, L"UIOrderList", nullptr, &type, data.data(), &bytes) == ERROR_SUCCESS) {
+            for (DWORD offset = 0; offset + sizeof(ULONGLONG) <= bytes; offset += sizeof(ULONGLONG)) {
+                ULONGLONG id = 0;
+                memcpy(&id, data.data() + offset, sizeof(id));
+                if (id) keys.push_back(std::to_wstring(id));
+            }
+        }
+    }
+
+    // Older Windows builds may not have UIOrderList. Registry enumeration is
+    // still safe here because every candidate must pass Shell_NotifyIconGetRect.
+    if (keys.empty()) {
+        for (DWORD i = 0;; ++i) {
+            wchar_t keyName[256]{};
+            DWORD length = (DWORD)std::size(keyName);
+            if (RegEnumKeyExW(root, i, keyName, &length, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            keys.emplace_back(keyName);
+        }
+    }
+    return keys;
+}
+
+struct ProcessMap {
+    std::unordered_map<DWORD, std::wstring> paths;
+    std::function<std::wstring(const std::wstring&)> normalize;
+};
+
+inline void buildProcessMap(ProcessMap& map) {
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W process{};
+    process.dwSize = sizeof(process);
+    if (Process32FirstW(snapshot, &process)) do {
+        HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process.th32ProcessID);
+        if (handle) {
+            wchar_t path[32768]{};
+            DWORD length = (DWORD)std::size(path);
+            if (QueryFullProcessImageNameW(handle, 0, path, &length)) {
+                map.paths[process.th32ProcessID] = map.normalize(path);
+            }
+            CloseHandle(handle);
+        }
+    } while (Process32NextW(snapshot, &process));
+    CloseHandle(snapshot);
+}
+
+struct WindowSearch {
+    const ProcessMap* processes = nullptr;
+    std::wstring executable;
+    std::vector<HWND> matches;
+};
+
+inline BOOL CALLBACK collectOwnerWindow(HWND window, LPARAM parameter) {
+    auto* search = (WindowSearch*)parameter;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    auto it = search->processes->paths.find(pid);
+    if (it != search->processes->paths.end() && it->second == search->executable)
+        search->matches.push_back(window);
+    return TRUE;
+}
+
+inline bool liveRectForGuid(const GUID& guid, RECT& bounds) {
+    NOTIFYICONIDENTIFIER id{};
+    id.cbSize = sizeof(id);
+    id.guidItem = guid;
+    return SUCCEEDED(Shell_NotifyIconGetRect(&id, &bounds)) &&
+           bounds.right > bounds.left && bounds.bottom > bounds.top;
+}
+
+inline bool liveRectForUid(const std::vector<HWND>& windows, UINT uid, HWND& owner, RECT& bounds) {
+    for (HWND window : windows) {
+        NOTIFYICONIDENTIFIER id{};
+        id.cbSize = sizeof(id);
+        id.hWnd = window;
+        id.uID = uid;
+        id.guidItem = GUID_NULL;
+        if (SUCCEEDED(Shell_NotifyIconGetRect(&id, &bounds)) &&
+            bounds.right > bounds.left && bounds.bottom > bounds.top) {
+            owner = window;
+            return true;
+        }
+    }
+    return false;
+}
+
+inline Result enumerateLiveIcons(const std::function<std::wstring(const std::wstring&)>& normalizePath) {
+    Result result;
+    scanning.store(true, std::memory_order_release);
+    struct Reset { ~Reset() { scanning.store(false, std::memory_order_release); } } reset;
+
+    HKEY root = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings", 0, KEY_READ, &root) != ERROR_SUCCESS) {
+        result.diagnostic1 = L"NotifyIconSettings registry key unavailable";
+        result.diagnostic2 = L"No notification icons can be verified";
+        publishDiagnostic(result.diagnostic1, result.diagnostic2);
+        return result;
+    }
+
+    ProcessMap processes;
+    processes.normalize = normalizePath;
+    buildProcessMap(processes);
+
+    const std::vector<std::wstring> order = orderedRegistryKeys(root);
+    int overflowIndex = 0;
+    for (const std::wstring& keyName : order) {
+        ++result.registryEntries;
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(root, keyName.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS) continue;
+
+        Icon icon;
+        icon.registryKey = keyName;
+        readString(key, L"ExecutablePath", icon.executable);
+        readString(key, L"InitialTooltip", icon.tooltip);
+
+        ULONGLONG number = 0;
+        icon.hasUid = readNumber(key, L"UID", number);
+        icon.uid = icon.hasUid ? (UINT)number : 0;
+
+        ULONGLONG promoted = 0;
+        if (readNumber(key, L"IsPromoted", promoted)) icon.overflow = (promoted == 0);
+
+        std::wstring guidText;
+        if (readString(key, L"IconGuid", guidText) &&
+            SUCCEEDED(CLSIDFromString(guidText.c_str(), &icon.guid)) &&
+            !IsEqualGUID(icon.guid, GUID_NULL)) {
+            icon.hasGuid = true;
+            ++result.guidEntries;
+        }
+        RegCloseKey(key);
+
+        // Explorer's live icon table is the source of truth. Registry entries
+        // can remain for days after an app removes its icon, so never display a
+        // candidate unless Shell_NotifyIconGetRect confirms it still exists.
+        bool active = false;
+        if (icon.hasGuid) {
+            active = liveRectForGuid(icon.guid, icon.bounds);
+        } else if (icon.hasUid && !icon.executable.empty()) {
+            ++result.uidEntries;
+            WindowSearch search;
+            search.processes = &processes;
+            search.executable = normalizePath(icon.executable);
+            EnumWindows(collectOwnerWindow, (LPARAM)&search);
+            active = liveRectForUid(search.matches, icon.uid, icon.owner, icon.bounds);
+        }
+
+        if (active) {
+            ++result.shellValidated;
+            if (icon.overflow) icon.overflowIndex = overflowIndex++;
+            icon.name = icon.tooltip;
+            if (icon.name.empty()) {
+                const size_t slash = icon.executable.find_last_of(L"\\/");
+                icon.name = slash == std::wstring::npos ? icon.executable : icon.executable.substr(slash + 1);
+            }
+            if (icon.name.empty()) icon.name = keyName;
+            result.icons.push_back(std::move(icon));
+        } else {
+            ++result.rejectedStale;
+        }
+    }
+    RegCloseKey(root);
+
+    wchar_t line1[256]{}, line2[256]{};
+    swprintf(line1, 256, L"Registry=%lu ShellLive=%lu Stale=%lu",
+             (unsigned long)result.registryEntries, (unsigned long)result.shellValidated,
+             (unsigned long)result.rejectedStale);
+    swprintf(line2, 256, L"GUID=%lu UID=%lu Overflow=%d",
+             (unsigned long)result.guidEntries, (unsigned long)result.uidEntries,
+             overflowIndex);
+    result.diagnostic1 = line1;
+    result.diagnostic2 = line2;
+    publishDiagnostic(result.diagnostic1, result.diagnostic2);
+    return result;
+}
+
+inline bool sendRightClick(const RECT& bounds) {
+    POINT point{bounds.left + (bounds.right - bounds.left) / 2,
+                bounds.top + (bounds.bottom - bounds.top) / 2};
+    if (!SetCursorPos(point.x, point.y)) return false;
+    INPUT input[2]{};
+    input[0].type = INPUT_MOUSE;
+    input[0].mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
+    input[1].type = INPUT_MOUSE;
+    input[1].mi.dwFlags = MOUSEEVENTF_RIGHTUP;
+    return SendInput(2, input, sizeof(INPUT)) == 2;
+}
+
+inline void revealTaskbars(std::vector<std::pair<HWND, bool>>& windows) {
     for (const wchar_t* cls : {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"}) {
         HWND previous = nullptr;
         while ((previous = FindWindowExW(nullptr, previous, cls, nullptr))) {
-            const bool wasVisible = IsWindowVisible(previous) != FALSE;
-            windows.emplace_back(previous, wasVisible);
-            if (found) ++*found;
-            if (!wasVisible) ShowWindow(previous, SW_SHOWNOACTIVATE);
-            if (IsWindowVisible(previous) && shown) ++*shown;
+            const bool visible = IsWindowVisible(previous) != FALSE;
+            windows.emplace_back(previous, visible);
+            if (!visible) ShowWindow(previous, SW_SHOWNOACTIVATE);
         }
     }
 }
@@ -80,327 +302,115 @@ inline void restoreTaskbars(const std::vector<std::pair<HWND, bool>>& windows) {
     }
 }
 
-inline IUIAutomationElement* findNamed(IUIAutomation* automation, IUIAutomationElement* root,
-                                       const wchar_t* name) {
-    if (!automation || !root || !name) return nullptr;
-    VARIANT value;
-    VariantInit(&value);
-    value.vt = VT_BSTR;
-    value.bstrVal = SysAllocString(name);
-    if (!value.bstrVal) return nullptr;
+inline void sendWinBEnter() {
+    INPUT keys[4]{};
+    keys[0].type = INPUT_KEYBOARD; keys[0].ki.wVk = VK_LWIN;
+    keys[1].type = INPUT_KEYBOARD; keys[1].ki.wVk = 'B';
+    keys[2].type = INPUT_KEYBOARD; keys[2].ki.wVk = 'B'; keys[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    keys[3].type = INPUT_KEYBOARD; keys[3].ki.wVk = VK_LWIN; keys[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(4, keys, sizeof(INPUT));
+    Sleep(80);
+    INPUT enter[2]{};
+    enter[0].type = INPUT_KEYBOARD; enter[0].ki.wVk = VK_RETURN;
+    enter[1].type = INPUT_KEYBOARD; enter[1].ki.wVk = VK_RETURN; enter[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, enter, sizeof(INPUT));
+}
 
-    IUIAutomationCondition* condition = nullptr;
-    IUIAutomationElement* found = nullptr;
-    const HRESULT created = automation->CreatePropertyCondition(UIA_NamePropertyId, value, &condition);
-    VariantClear(&value);
-    if (SUCCEEDED(created) && condition) {
-        root->FindFirst(TreeScope_Descendants, condition, &found);
-        condition->Release();
+inline bool showOverflowContextMenu(const Icon& icon) {
+    HWND outer = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
+    if (!outer) {
+        sendWinBEnter();
+        Sleep(140);
+        outer = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
     }
-    return found;
-}
+    if (!outer) return false;
 
-inline bool invokeElement(IUIAutomationElement* element) {
-    if (!element) return false;
-    IUIAutomationInvokePattern* invoke = nullptr;
-    const HRESULT hr = element->GetCurrentPatternAs(
-        UIA_InvokePatternId, IID_IUIAutomationInvokePattern, (void**)&invoke);
-    if (FAILED(hr) || !invoke) return false;
-    const HRESULT invoked = invoke->Invoke();
-    invoke->Release();
-    return SUCCEEDED(invoked);
-}
-
-inline void addButton(Result& result, IUIAutomationElement* element, bool overflow) {
-    if (!element) return;
-
-    BSTR bName = nullptr, bClass = nullptr, bId = nullptr;
-    RECT rect{};
-    BOOL offscreen = FALSE;
-    int controlType = 0;
-    element->get_CurrentName(&bName);
-    element->get_CurrentClassName(&bClass);
-    element->get_CurrentAutomationId(&bId);
-    element->get_CurrentBoundingRectangle(&rect);
-    element->get_CurrentIsOffscreen(&offscreen);
-    element->get_CurrentControlType(&controlType);
-
-    std::wstring name = bName ? bName : L"";
-    const std::wstring className = bClass ? bClass : L"";
-    const std::wstring automationId = bId ? bId : L"";
-    if (bName) SysFreeString(bName);
-    if (bClass) SysFreeString(bClass);
-    if (bId) SysFreeString(bId);
-
-    // Only live buttons in the real notification areas are accepted. Registry
-    // history/process presence is deliberately not used as a source of icons:
-    // those records can survive after an app removes its tray icon.
-    if (controlType != UIA_ButtonControlTypeId || offscreen ||
-        rect.right <= rect.left || rect.bottom <= rect.top || name.empty()) return;
-
-    const bool duplicate = std::any_of(result.icons.begin(), result.icons.end(), [&](const Icon& old) {
-        return old.name == name && old.automationId == automationId &&
-               old.bounds.left == rect.left && old.bounds.top == rect.top &&
-               old.bounds.right == rect.right && old.bounds.bottom == rect.bottom &&
-               old.overflow == overflow;
-    });
-    if (!duplicate) result.icons.push_back({name, className, automationId, rect, overflow, controlType});
-}
-
-inline ULONG collectButtons(Result& result, IUIAutomationElement* area, bool overflow,
-                            IUIAutomationCondition* buttonCondition) {
-    if (!area || !buttonCondition) return 0;
-    IUIAutomationElementArray* buttons = nullptr;
-    if (FAILED(area->FindAll(TreeScope_Children, buttonCondition, &buttons)) || !buttons) return 0;
-
-    int count = 0;
-    ULONG collected = 0;
-    if (SUCCEEDED(buttons->get_Length(&count))) {
-        for (int i = 0; i < count && collected < 128; ++i) {
-            IUIAutomationElement* button = nullptr;
-            if (SUCCEEDED(buttons->GetElement(i, &button)) && button) {
-                const size_t before = result.icons.size();
-                addButton(result, button, overflow);
-                if (result.icons.size() > before) ++collected;
-                button->Release();
-            }
-        }
-    }
-    buttons->Release();
-    return collected;
-}
-
-inline bool createAutomation(IUIAutomation** automation) {
-    if (!automation) return false;
-    *automation = nullptr;
-    return SUCCEEDED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
-                                      IID_IUIAutomation, (void**)automation)) && *automation;
-}
-
-inline Result enumerateLiveIcons() {
-    Result result;
-    std::vector<std::pair<HWND, bool>> taskbars;
-    scanning.store(true, std::memory_order_release);
-    struct Cleanup {
-        std::vector<std::pair<HWND, bool>>& windows;
-        ~Cleanup() {
-            restoreTaskbars(windows);
-            scanning.store(false, std::memory_order_release);
-        }
-    } cleanup{taskbars};
-
-    revealTaskbars(taskbars, &result.taskbars, &result.madeVisible);
-    if (!result.taskbars) {
-        result.diagnostic1 = L"Taskbars=0; Explorer taskbar window not found";
-        result.diagnostic2 = L"No live notification-area UI is available";
-        publishDiagnostic(result.diagnostic1, result.diagnostic2);
-        return result;
-    }
-
-    // XAML taskbar elements are published only while Explorer's taskbar is visible.
-    Sleep(120);
-    result.coInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool uninitialize = SUCCEEDED(result.coInit);
-    if (FAILED(result.coInit) && result.coInit != RPC_E_CHANGED_MODE) {
-        result.diagnostic1 = L"CoInitializeEx failed";
-        result.diagnostic2 = L"UI Automation could not be initialized";
-        publishDiagnostic(result.diagnostic1, result.diagnostic2);
-        return result;
-    }
-
-    IUIAutomation* automation = nullptr;
-    if (createAutomation(&automation)) {
-        IUIAutomationElement* desktop = nullptr;
-        result.root = automation->GetRootElement(&desktop);
-        if (SUCCEEDED(result.root) && desktop) {
-            VARIANT typeValue;
-            VariantInit(&typeValue);
-            typeValue.vt = VT_I4;
-            typeValue.lVal = UIA_ButtonControlTypeId;
-            IUIAutomationCondition* buttonCondition = nullptr;
-            result.condition = automation->CreatePropertyCondition(
-                UIA_ControlTypePropertyId, typeValue, &buttonCondition);
-
-            if (SUCCEEDED(result.condition) && buttonCondition) {
-                // Current Windows exposes the taskbar's real notification icons
-                // through these named UIA containers. Find them from the desktop
-                // root because the XAML island is not reliably a child of the
-                // Shell_TrayWnd window on Windows 11.
-                IUIAutomationElement* userArea = findNamed(automation, desktop, L"User Promoted Notification Area");
-                IUIAutomationElement* systemArea = findNamed(automation, desktop, L"System Promoted Notification Area");
-                result.userAreaButtons = collectButtons(result, userArea, false, buttonCondition);
-                result.systemAreaButtons = collectButtons(result, systemArea, false, buttonCondition);
-
-                // Overflow icons do not exist in the UIA tree while the flyout is
-                // collapsed. Expand the actual notification chevron, enumerate
-                // the flyout's live buttons, and collapse it again afterwards.
-                IUIAutomationElement* chevron = findNamed(automation, desktop, L"Notification Chevron");
-                bool overflowOpened = chevron && invokeElement(chevron);
-                if (overflowOpened) {
-                    Sleep(140);
-                    IUIAutomationElement* freshDesktop = nullptr;
-                    if (SUCCEEDED(automation->GetRootElement(&freshDesktop)) && freshDesktop) {
-                        IUIAutomationElement* overflowArea = findNamed(
-                            automation, freshDesktop, L"Overflow Notification Area");
-                        result.overflowAreaButtons = collectButtons(
-                            result, overflowArea, true, buttonCondition);
-                        if (overflowArea) overflowArea->Release();
-                        freshDesktop->Release();
-                    }
-                    // Close only the flyout we opened. The UIA chevron itself may
-                    // have been re-created when the taskbar XAML tree refreshed.
-                    IUIAutomationElement* freshDesktop = nullptr;
-                    if (SUCCEEDED(automation->GetRootElement(&freshDesktop)) && freshDesktop) {
-                        IUIAutomationElement* freshChevron = findNamed(
-                            automation, freshDesktop, L"Notification Chevron");
-                        if (freshChevron) {
-                            invokeElement(freshChevron);
-                            freshChevron->Release();
-                        }
-                        freshDesktop->Release();
-                    } else {
-                        invokeElement(chevron);
-                    }
-                }
-
-                buttonCondition->Release();
-                if (userArea) userArea->Release();
-                if (systemArea) systemArea->Release();
-                if (chevron) chevron->Release();
-            }
-            desktop->Release();
-        }
-        automation->Release();
-    }
-
-    if (uninitialize) CoUninitialize();
-
-    result.iconsFound = (ULONG)result.icons.size();
-    wchar_t line1[256]{}, line2[256]{};
-    swprintf(line1, 256, L"Live UIA: taskbars=%lu/%lu root=%08lX",
-             (unsigned long)result.madeVisible, (unsigned long)result.taskbars,
-             (unsigned long)result.root);
-    swprintf(line2, 256, L"User=%lu System=%lu Overflow=%lu Total=%lu",
-             (unsigned long)result.userAreaButtons, (unsigned long)result.systemAreaButtons,
-             (unsigned long)result.overflowAreaButtons, (unsigned long)result.iconsFound);
-    result.diagnostic1 = line1;
-    result.diagnostic2 = line2;
-    if (result.icons.empty()) result.diagnostic2 += L" | no live tray buttons exposed by UIA";
-    publishDiagnostic(result.diagnostic1, result.diagnostic2);
-    return result;
-}
-
-// Open the real Windows context menu for a live tray item. The menu belongs to
-// the owning app, not to the tray button itself, so the right mouse event must
-// be delivered at the icon's current screen coordinates.
-inline bool rightClickIcon(const std::wstring& trayName, const std::wstring& automationId,
-                           bool overflow) {
-    if (trayName.empty()) return false;
-
-    std::vector<std::pair<HWND, bool>> taskbars;
-    scanning.store(true, std::memory_order_release);
-    struct Cleanup {
-        std::vector<std::pair<HWND, bool>>& windows;
-        ~Cleanup() {
-            restoreTaskbars(windows);
-            scanning.store(false, std::memory_order_release);
-        }
-    } cleanup{taskbars};
-
-    revealTaskbars(taskbars);
-    if (taskbars.empty()) return false;
+    ShowWindowAsync(outer, SW_SHOW);
     Sleep(100);
+    HWND inner = FindWindowExW(outer, nullptr, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr);
+    if (!inner) return false;
 
     const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool uninitialize = SUCCEEDED(co);
     if (FAILED(co) && co != RPC_E_CHANGED_MODE) return false;
 
-    bool clicked = false;
+    bool shown = false;
     IUIAutomation* automation = nullptr;
-    if (createAutomation(&automation)) {
-        IUIAutomationElement* desktop = nullptr;
-        if (SUCCEEDED(automation->GetRootElement(&desktop)) && desktop) {
-            if (overflow) {
-                IUIAutomationElement* chevron = findNamed(automation, desktop, L"Notification Chevron");
-                if (chevron) {
-                    invokeElement(chevron);
-                    chevron->Release();
-                    Sleep(140);
-                    desktop->Release();
-                    desktop = nullptr;
-                    automation->GetRootElement(&desktop);
-                }
-            }
-
-            if (desktop) {
-                IUIAutomationElement* area = findNamed(
-                    automation, desktop, overflow ? L"Overflow Notification Area" : L"User Promoted Notification Area");
-                if (!area && !overflow)
-                    area = findNamed(automation, desktop, L"System Promoted Notification Area");
-
-                if (area) {
-                    VARIANT typeValue;
-                    VariantInit(&typeValue);
-                    typeValue.vt = VT_I4;
-                    typeValue.lVal = UIA_ButtonControlTypeId;
-                    IUIAutomationCondition* buttonCondition = nullptr;
-                    if (SUCCEEDED(automation->CreatePropertyCondition(
-                            UIA_ControlTypePropertyId, typeValue, &buttonCondition)) && buttonCondition) {
-                        IUIAutomationElementArray* buttons = nullptr;
-                        if (SUCCEEDED(area->FindAll(TreeScope_Children, buttonCondition, &buttons)) && buttons) {
-                            int count = 0;
-                            if (SUCCEEDED(buttons->get_Length(&count))) {
-                                for (int i = 0; i < count && !clicked; ++i) {
-                                    IUIAutomationElement* button = nullptr;
-                                    if (FAILED(buttons->GetElement(i, &button)) || !button) continue;
-
-                                    BSTR bName = nullptr, bId = nullptr;
-                                    RECT rect{};
-                                    BOOL offscreen = FALSE;
-                                    button->get_CurrentName(&bName);
-                                    button->get_CurrentAutomationId(&bId);
-                                    button->get_CurrentBoundingRectangle(&rect);
-                                    button->get_CurrentIsOffscreen(&offscreen);
-                                    const std::wstring name = bName ? bName : L"";
-                                    const std::wstring id = bId ? bId : L"";
-                                    if (bName) SysFreeString(bName);
-                                    if (bId) SysFreeString(bId);
-
-                                    const bool idMatches = automationId.empty() || id == automationId;
-                                    const bool nameMatches = _wcsicmp(name.c_str(), trayName.c_str()) == 0;
-                                    if (!offscreen && nameMatches && idMatches &&
-                                        rect.right > rect.left && rect.bottom > rect.top) {
-                                        POINT pt{rect.left + (rect.right - rect.left) / 2,
-                                                 rect.top + (rect.bottom - rect.top) / 2};
-                                        if (SetCursorPos(pt.x, pt.y)) {
-                                            INPUT input[2]{};
-                                            input[0].type = INPUT_MOUSE;
-                                            input[0].mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
-                                            input[1].type = INPUT_MOUSE;
-                                            input[1].mi.dwFlags = MOUSEEVENTF_RIGHTUP;
-                                            clicked = SendInput(2, input, sizeof(INPUT)) == 2;
-                                        }
-                                    }
-                                    button->Release();
-                                }
+    if (SUCCEEDED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_IUIAutomation, (void**)&automation)) && automation) {
+        IUIAutomationElement* root = nullptr;
+        if (SUCCEEDED(automation->ElementFromHandle(inner, &root)) && root) {
+            IUIAutomationCondition* allCondition = nullptr;
+            if (SUCCEEDED(automation->CreateTrueCondition(&allCondition)) && allCondition) {
+                IUIAutomationElementArray* children = nullptr;
+                if (SUCCEEDED(root->FindAll(TreeScope_Children, allCondition, &children)) && children) {
+                    int count = 0;
+                    if (SUCCEEDED(children->get_Length(&count))) {
+                        int selected = -1;
+                        for (int i = 0; i < count; ++i) {
+                            IUIAutomationElement* child = nullptr;
+                            if (FAILED(children->GetElement(i, &child)) || !child) continue;
+                            BSTR bName = nullptr;
+                            child->get_CurrentName(&bName);
+                            const std::wstring name = bName ? bName : L"";
+                            if (bName) SysFreeString(bName);
+                            if (!icon.tooltip.empty() && _wcsicmp(name.c_str(), icon.tooltip.c_str()) == 0) {
+                                selected = i;
+                                child->Release();
+                                break;
                             }
-                            buttons->Release();
+                            child->Release();
                         }
-                        buttonCondition->Release();
+                        if (selected < 0 && icon.overflowIndex >= 0 && icon.overflowIndex < count)
+                            selected = icon.overflowIndex;
+
+                        if (selected >= 0) {
+                            IUIAutomationElement* element = nullptr;
+                            if (SUCCEEDED(children->GetElement(selected, &element)) && element) {
+                                IUIAutomationElement3* element3 = nullptr;
+                                if (SUCCEEDED(element->QueryInterface(IID_PPV_ARGS(&element3))) && element3) {
+                                    shown = SUCCEEDED(element3->ShowContextMenu());
+                                    element3->Release();
+                                }
+                                element->Release();
+                            }
+                        }
                     }
-                    area->Release();
+                    children->Release();
                 }
-                desktop->Release();
+                allCondition->Release();
             }
+            root->Release();
         }
         automation->Release();
     }
-
-    // Give Explorer time to deliver the click notification and let the owning
-    // app create its popup before restoring the taskbar's previous visibility.
-    if (clicked) Sleep(110);
     if (uninitialize) CoUninitialize();
-    return clicked;
+    Sleep(shown ? 120 : 0);
+    ShowWindowAsync(outer, SW_HIDE);
+    return shown;
+}
+
+inline bool rightClickIcon(const Icon& icon) {
+    std::vector<std::pair<HWND, bool>> taskbars;
+    revealTaskbars(taskbars);
+    struct Cleanup {
+        std::vector<std::pair<HWND, bool>>& windows;
+        ~Cleanup() { restoreTaskbars(windows); }
+    } cleanup{taskbars};
+
+    if (icon.overflow) {
+        if (showOverflowContextMenu(icon)) return true;
+    }
+
+    RECT currentBounds{};
+    bool active = false;
+    if (icon.hasGuid) active = liveRectForGuid(icon.guid, currentBounds);
+    else if (icon.hasUid && icon.owner) {
+        HWND owner = nullptr;
+        active = liveRectForUid({icon.owner}, icon.uid, owner, currentBounds);
+    }
+    if (!active) currentBounds = icon.bounds;
+    return sendRightClick(currentBounds);
 }
 
 } // namespace dock::trayproxy

@@ -3862,9 +3862,8 @@ private:
     std::unordered_map<std::wstring, std::wstring> iconeNDaExe;   // eseguibile chiesto al posto dell'AppUserModelID -> AppUserModelID
     IDWriteTextFormat* fmtGrande = nullptr;
     struct AppSfondo {
-        std::wstring nome, exe, avvio, chiaveReg, idTray, nomeTray, automationId;
-        RECT rettTray{};
-        bool overflow = false;
+        std::wstring nome, exe, avvio, chiaveReg;
+        trayproxy::Icon tray;
         ID2D1Bitmap* icona = nullptr;
     };
     struct Elemento { D2D1_RECT_F r; Azione azione; int indice; };
