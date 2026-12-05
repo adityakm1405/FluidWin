@@ -166,7 +166,7 @@ inline auto Motore::altezzaVista(int tipo) const -> float {
     const float testa = std::round(TESTA * dpi);
     float h;
     if (tipo == P_SFONDO) h = altezzaSfondo() + testa;
-    else if (tipo == P_WIDGET) h = std::round(560 * dpi) + testa;
+    else if (tipo == P_WIDGET) h = std::round(532 * dpi) + testa;
     else if (tipo == P_NOTIFICHE) h = altezzaNotifiche() + testa;
     else if (tipo == P_MIXER) h = altezzaMixer() + testa;
     else if (tipo == P_APPUNTI) h = altezzaAppunti() + testa;
@@ -1679,7 +1679,7 @@ inline auto Motore::disegnaWidget(bool scuro, D2D1_COLOR_F ink) -> void {
     y += 28 * dpi;
     if (fe == widget::F_NESSUNA) { pennello->SetColor(tenue); scrivi(testi::t(L"Notizie spente: scegli una fonte qui sopra", L"News is off: pick a source above"), fmtSotto, {m, y, PW - m, y + 20 * dpi}); return; }
     if (wid.notizie.empty()) { pennello->SetColor(tenue); scrivi(testi::t(L"Notizie in arrivo…", L"Loading news…"), fmtSotto, {m, y, PW - m, y + 20 * dpi}); }
-    for (size_t i = 0; i < wid.notizie.size() && y + 56 * dpi < PH - m; i++) {
+    for (size_t i = 0; i < wid.notizie.size() && y + 56 * dpi <= PH - m + 0.5f; i++) {
         const auto& nz = wid.notizie[i];
         const D2D1_RECT_F r = {m - 8 * dpi, y, PW - m + 8 * dpi, y + 56 * dpi};
         evidenzia(aggiungi(r, A_NOTIZIA, (int)i), r, scuro, std::min(rp, 12 * dpi));
