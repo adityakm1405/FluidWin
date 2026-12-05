@@ -385,7 +385,8 @@ inline auto Motore::posizionaPannello(double k) -> void {
         allineaPannelloAlDock();
         const RECT r = rettPannello;
         aperturaVetroCentro = k;
-        SetWindowPos(pannello, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
+        const HWND after = trayMenuAperto && trayMenuPopup ? trayMenuPopup : HWND_TOPMOST;
+        SetWindowPos(pannello, after, r.left, r.top, r.right - r.left, r.bottom - r.top,
                      SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 
         // Read back the actual panel bounds after positioning. This keeps the join line
@@ -1031,7 +1032,9 @@ inline auto Motore::disegnaSfondo(bool scuro, D2D1_COLOR_F ink) -> void {
     const float tw = (PW - 2 * m) / 4, th = 70 * dpi, top = 8 * dpi;
     if (appSfondo.empty()) {
         pennello->SetColor({ink.r, ink.g, ink.b, ink.a * 0.6f});
-        scrivi(testi::t(L"Nessuna app in background", L"No apps in the background"), fmtSotto, {m, top, PW - m, top + 40 * dpi});
+        scrivi(testi::t(L"Nessuna app in background", L"No apps in the background"), fmtSotto, {m, top, PW - m, top + 18 * dpi});
+        scrivi(trayproxy::diagnosticLine1(), fmtNome, {m, top + 20 * dpi, PW - m, top + 35 * dpi});
+        scrivi(trayproxy::diagnosticLine2(), fmtNome, {m, top + 36 * dpi, PW - m, top + 52 * dpi});
     }
     for (size_t i = 0; i < appSfondo.size() && i < 24; i++) {
         const float x = m + (i % 4) * tw, y = top + (i / 4) * th;
@@ -2072,16 +2075,21 @@ inline auto Motore::iconaSfondo(const std::wstring& exe, HKEY, const wchar_t* so
     return nullptr;
 }
 
-inline auto Motore::fotoIconaSfondo(const std::wstring& exe) -> ID2D1Bitmap* {
-    auto k = chiaviSfondo.find(exe);
-    if (k == chiaviSfondo.end()) return nullptr;
+inline auto Motore::fotoIconaSfondo(const std::wstring& exe, const std::wstring& sottochiave) -> ID2D1Bitmap* {
+    std::wstring sotto = sottochiave;
+    if (sotto.empty()) {
+        auto k = chiaviSfondo.find(exe);
+        if (k == chiaviSfondo.end()) return nullptr;
+        sotto = k->second;
+    }
     HKEY chiave = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings", 0, KEY_READ, &chiave) != ERROR_SUCCESS) return nullptr;
     ID2D1Bitmap* b = nullptr;
     DWORD n = 0;
-    if (RegGetValueW(chiave, k->second.c_str(), L"IconSnapshot", RRF_RT_REG_BINARY, nullptr, nullptr, &n) == ERROR_SUCCESS && n && n < 4 * 1024 * 1024) {
+    if (RegGetValueW(chiave, sotto.c_str(), L"IconSnapshot", RRF_RT_REG_BINARY, nullptr, nullptr, &n) == ERROR_SUCCESS && n && n < 4 * 1024 * 1024) {
         std::vector<BYTE> png(n);
-        if (RegGetValueW(chiave, k->second.c_str(), L"IconSnapshot", RRF_RT_REG_BINARY, nullptr, png.data(), &n) == ERROR_SUCCESS) b = bitmapDaPng(png.data(), n);
+        if (RegGetValueW(chiave, sotto.c_str(), L"IconSnapshot", RRF_RT_REG_BINARY, nullptr, png.data(), &n) == ERROR_SUCCESS)
+            b = bitmapDaPng(png.data(), n);
     }
     RegCloseKey(chiave);
     return b;
@@ -2203,11 +2211,9 @@ inline auto Motore::leggiAppSfondo() -> void {
     inSottofondo([ris] { *ris = elencaAppSfondo(); }, [this, ris] {
         lavoroSfondo = false;
         for (auto& a : *ris) {
-            // Preferisci l'icona effettiva salvata da Windows per la barra delle notifiche;
-            // l'icona generica dell'eseguibile resta solo come ripiego.
-            chiaviSfondo[a.exe] = a.chiaveReg;
-            a.icona = fotoIconaSfondo(a.exe);
-            if (!a.icona) a.icona = iconaSfondo(a.exe, nullptr, a.chiaveReg.c_str());
+            if (!a.chiaveReg.empty() && !a.exe.empty()) chiaviSfondo[a.exe] = a.chiaveReg;
+            a.icona = a.chiaveReg.empty() ? nullptr : fotoIconaSfondo(a.exe, a.chiaveReg);
+            if (!a.icona && !a.exe.empty()) a.icona = iconaSfondo(a.exe, nullptr, a.chiaveReg.c_str());
         }
         appSfondo = std::move(*ris);
         // pannello aperto: si allunga o si accorcia con le righe di icone (il bordo in basso resta fermo)
@@ -2230,49 +2236,33 @@ inline auto Motore::altezzaSfondo() const -> float {
 }
 
 inline auto Motore::elencaAppSfondo() -> std::vector<AppSfondo> {
-    std::unordered_set<std::wstring> attivi;
-    HANDLE sn = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    PROCESSENTRY32W pe{}; pe.dwSize = sizeof(pe);
-    if (sn != INVALID_HANDLE_VALUE && Process32FirstW(sn, &pe)) do {
-        if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID)) {
-            wchar_t b[MAX_PATH]; DWORD n = MAX_PATH;
-            if (QueryFullProcessImageNameW(p, 0, b, &n)) attivi.insert(minuscolo(b));
-            CloseHandle(p);
-        }
-    } while (Process32NextW(sn, &pe));
-    if (sn != INVALID_HANDLE_VALUE) CloseHandle(sn);
-    wchar_t buf[MAX_PATH]; GetModuleFileNameW(nullptr, buf, MAX_PATH); const std::wstring proprio = minuscolo(buf);
-    GetWindowsDirectoryW(buf, MAX_PATH); const std::wstring dirWin = minuscolo(buf) + L"\\";
+    const trayproxy::Result scansione = trayproxy::enumerateLiveIcons(
+        [](const std::wstring& path) { return minuscolo(risolviCartella(path)); });
+
+    wchar_t buf[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    const std::wstring proprio = minuscolo(buf);
+    GetWindowsDirectoryW(buf, MAX_PATH);
+    const std::wstring dirWin = minuscolo(buf) + L"\\";
 
     std::vector<AppSfondo> nuove;
-    HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings", 0, KEY_READ, &k) == ERROR_SUCCESS) {
-        wchar_t sub[256];
-        for (DWORD i = 0;; i++) {
-            DWORD n = 256;
-            if (RegEnumKeyExW(k, i, sub, &n, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
-            wchar_t percorso[1024]; DWORD sz = sizeof(percorso);
-            if (RegGetValueW(k, sub, L"ExecutablePath", RRF_RT_REG_SZ, nullptr, percorso, &sz) != ERROR_SUCCESS) continue;
-            const std::wstring exe = minuscolo(risolviCartella(percorso));
-            if (!attivi.count(exe) || exe == dirWin + L"explorer.exe") continue;   // explorer: volume, rete... gia' nell'isola
-            if (std::any_of(nuove.begin(), nuove.end(), [&](const AppSfondo& a) { return a.exe == exe; })) continue;
-            AppSfondo a; a.exe = exe;
-            wchar_t tip[256] = L""; DWORD ts = sizeof(tip);
-            RegGetValueW(k, sub, L"InitialTooltip", RRF_RT_REG_SZ, nullptr, tip, &ts);
-            a.nome = exe == proprio ? L"FluidWin" : exe.find(L"securityhealthsystray") != std::wstring::npos ? testi::t(L"Sicurezza di Windows", L"Windows Security") : nomeDaTooltip(tip);
-            if (a.nome.empty()) a.nome = nomeExe(exe);
-            a.chiaveReg = sub;   // l'icona la chiede poi il thread principale
-            // come si apre: rilanciarle e' il modo ufficiale (le app da area di notifica mostrano la loro finestra)
-            if (exe == proprio) a.avvio = L"*fluidwin";
-            else if (exe.find(L"securityhealthsystray") != std::wstring::npos) a.avvio = L"windowsdefender:";
-            else if (exe.rfind(dirWin, 0) == 0) a.avvio = L"";                    // componenti di Windows: pannello nativo
-            else if (exe.find(L"\\windowsapps\\") != std::wstring::npos) a.avvio = avvioPacchetto(exe);
-            else a.avvio = exe;
-            nuove.push_back(std::move(a));
-        }
-        RegCloseKey(k);
+    for (const auto& live : scansione.icons) {
+        AppSfondo a;
+        a.tray = live;
+        a.exe = live.executable.empty() ? L"" : minuscolo(risolviCartella(live.executable));
+        a.chiaveReg = live.registryKey;
+        a.nome = nomeDaTooltip(live.tooltip);
+        if (a.nome.empty()) a.nome = live.name;
+
+        if (a.exe == proprio) a.avvio = L"*fluidwin";
+        else if (a.exe.find(L"securityhealthsystray") != std::wstring::npos) a.avvio = L"windowsdefender:";
+        else if (!a.exe.empty() && a.exe.rfind(dirWin, 0) == 0) a.avvio = L"";
+        else if (!a.exe.empty() && a.exe.find(L"\\windowsapps\\") != std::wstring::npos) a.avvio = avvioPacchetto(a.exe);
+        else if (!a.exe.empty()) a.avvio = a.exe;
+        else a.avvio = L"*unmapped";
+
+        nuove.push_back(std::move(a));
     }
-    std::sort(nuove.begin(), nuove.end(), [](const AppSfondo& a, const AppSfondo& b) { return minuscolo(a.nome) < minuscolo(b.nome); });
     return nuove;
 }
 
@@ -2330,6 +2320,7 @@ inline auto Motore::apriPagina(const wchar_t* uri) -> void { ShellExecuteW(nullp
 inline auto Motore::pannelloWindows() -> void { tastiWin('B'); SetTimer(icone, TIMER_INVIO, 220, nullptr); }
 
 inline auto Motore::apriAppSfondo(const AppSfondo& a) -> void {
+    if (a.avvio == L"*unmapped") return;  // live UIA icon without a trustworthy registry-to-app match
     if (a.avvio == L"*fluidwin") {   // FluidWin stesso: il suo menu (pausa, esci)
         nascondiPannello();   // il menu blocca il disegno finche' resta aperto: niente dissolvenza a meta'
         PostMessageW(FindWindowW(L"FluidWin.Messaggi", nullptr), WM_APP + 1, 1, WM_LBUTTONUP);
@@ -2546,22 +2537,37 @@ inline LRESULT CALLBACK Motore::procPannello(HWND h, UINT m, WPARAM w, LPARAM l)
             d->pPremuto = -1; d->pDirty = true;
             return 0;
         }
-        case WM_RBUTTONUP: {   // app in background: menu con l'alternativa del pannello di Windows
+        case WM_RBUTTONUP: {   // inoltra il menu contestuale all'icona originale di Windows
             const int e = d->elementoIn(x, y);
             if (e >= 0 && d->elementi[e].azione == A_RETE) { d->chiudiPannello(); apriPagina(L"ms-settings:network-status"); return 0; }
             if (e >= 0 && d->elementi[e].azione == A_BLUETOOTH) { d->chiudiPannello(); apriPagina(L"ms-settings:bluetooth"); return 0; }
             if (e < 0 || d->elementi[e].azione != A_APP) return 0;
-            POINT pt{(LONG)x, (LONG)y}; ClientToScreen(h, &pt);
+
             const int indice = d->elementi[e].indice;
-            const std::wstring exe = indice >= 0 && indice < (int)d->appSfondo.size() ? d->appSfondo[indice].exe : L"";
-            const int s = (int)d->menuScheda({menu::voce(testi::t(L"Apri", L"Open"), 1), menu::separatore(),
-                                               menu::voce(testi::t(L"Altre opzioni (pannello di Windows)", L"More options (Windows panel)"), 2)}, pt, h);
-            // nel frattempo l'elenco puo' essere stato riletto (in ordine di nome): si ritrova la stessa app
-            if (s == 1) {
-                for (size_t k = 0; k < d->appSfondo.size(); k++)
-                    if (d->appSfondo[k].exe == exe) { d->eseguiPannello(Elemento{{}, A_APP, (int)k}); break; }
-            }
-            else if (s == 2) { d->chiudiPannello(); d->pannelloWindows(); }
+            if (indice < 0 || indice >= (int)d->appSfondo.size()) return 0;
+            const trayproxy::Icon tray = d->appSfondo[indice].tray;
+
+            // Suppress the normal focus-loss close path until the app's native
+            // context menu has closed. This keeps the expanded Control Center alive.
+            d->trayMenuAperto = true;
+            d->trayMenuEventDepth.store(0, std::memory_order_release);
+            d->trayMenuSawStart.store(false, std::memory_order_release);
+            d->trayMenuSawPopup = false;
+            d->trayMenuPopup = nullptr;
+            d->trayMenuStartedAt = d->adesso();
+            d->trayMenuLastPopupAt = 0;
+            d->trayMenuForegroundBefore = GetForegroundWindow();
+            if (d->trayMenuHook) UnhookWinEvent(d->trayMenuHook);
+            d->trayMenuHook = SetWinEventHook(
+                EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPEND, nullptr,
+                d->eventoMenuTray, 0, 0, WINEVENT_OUTOFCONTEXT);
+            SetTimer(h, TIMER_TRAY_MENU, 60, nullptr);
+
+            // Keep the Control Center visible. rightClickIcon temporarily places
+            // it behind the real taskbar hit target instead of hiding the panel
+            // and making every tray app icon disappear for a frame.
+            trayproxy::rightClickIcon(tray, d->pannello, d->vetroPannello);
+            d->pDirty = true;
             return 0;
         }
         case WM_MOUSEWHEEL:
@@ -2574,7 +2580,38 @@ inline LRESULT CALLBACK Motore::procPannello(HWND h, UINT m, WPARAM w, LPARAM l)
         case WM_CHAR:
             if (d->pannelloTipo == P_WIDGET && d->wCitta && !d->pChiusura && w != 27) d->carattereCitta((wchar_t)w);
             return 0;
+        case WM_TRAY_MENU_ENDED:
+            if (d->trayMenuEventDepth.load(std::memory_order_acquire) <= 0)
+                d->terminaMenuTray();
+            return 0;
         case WM_TIMER:
+            if (w == TIMER_TRAY_MENU) {
+                const HWND popup = trayproxy::contextMenuWindow(d->trayMenuForegroundBefore);
+                if (popup) {
+                    d->trayMenuSawPopup = true;
+                    d->trayMenuLastPopupAt = d->adesso();
+                    if (popup != d->trayMenuPopup) {
+                        d->trayMenuPopup = popup;
+                        // Z-order: native app menu, Control Center, its glass, then dock.
+                        if (d->vetroPannello && IsWindowVisible(d->vetroPannello))
+                            SetWindowPos(d->vetroPannello, popup, 0, 0, 0, 0,
+                                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                        if (d->pannello && IsWindowVisible(d->pannello))
+                            SetWindowPos(d->pannello, popup, 0, 0, 0, 0,
+                                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                    }
+                }
+
+                const bool sawStart = d->trayMenuSawStart.load(std::memory_order_acquire);
+                const LONG depth = d->trayMenuEventDepth.load(std::memory_order_acquire);
+                const double now = d->adesso();
+                if ((sawStart && depth <= 0) ||
+                    (!sawStart && !d->trayMenuSawPopup && now - d->trayMenuStartedAt > 2.5) ||
+                    (d->trayMenuSawPopup && !popup && now - d->trayMenuLastPopupAt > 0.25)) {
+                    d->terminaMenuTray();
+                }
+                return 0;
+            }
             if (w == TIMER_CITTA) {
                 if (d->pannelloTipo == P_WIDGET && d->wCitta && !d->pChiusura) d->passoCitta();
                 else KillTimer(h, TIMER_CITTA);
@@ -2596,6 +2633,7 @@ inline LRESULT CALLBACK Motore::procPannello(HWND h, UINT m, WPARAM w, LPARAM l)
         case WM_CLOSE: d->chiudiTutte(); return 0;   // Alt+F4: come Esc (la finestra non si distrugge, si riusa)
         // il fuoco va altrove (non all'altra carta): si chiudono tutte e due, una dopo l'altra
         case WM_ACTIVATE:
+            if (d->trayMenuAperto) return 0; // popup originale della tray: il Control Center resta aperto
             if (LOWORD(w) != WA_INACTIVE && h == d->pannello) d->pFuocoAvuto = true;
             if (LOWORD(w) == WA_INACTIVE && !d->schedaFinestra((HWND)l)) {
                 // primo piano perso appena aperto e senza nessun clic: e' Windows che lo rimbalza, non l'utente che va altrove
