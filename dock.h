@@ -113,6 +113,7 @@ static const UINT_PTR TIMER_CARET_L = 14; // lampeggio del cursore nel campo nom
 static const UINT_PTR TIMER_SEARCH_CARET_L = 15; // lampeggio cursore ricerca launcher
 static const UINT_PTR TIMER_DESKTOP = 12; // "Mostra il desktop" / "Ripristina le finestre": una finestra ogni 45 ms
 static const UINT_PTR TIMER_ANTEPRIME = 13; // anteprime delle finestre: quando aprirle e chiuderle (ogni 80 ms, solo col mouse sul dock o aperte)
+static const UINT_PTR TIMER_TRAY_MENU = 16; // mantiene il Control Center aperto mentre e' aperto il menu originale di un'icona tray
 static const wchar_t* const AVVIO_LAUNCHER = L"*launcher";   // la voce "App" del dock
 static const wchar_t* const AVVIO_CONTROLLO = L"*controllo";   // l'ultima voce: il centro di controllo
 static const wchar_t* const AVVIO_PILA = L"*pila";             // pila della cartella Download (prima del cestino)
@@ -1402,6 +1403,38 @@ public:
 
 private:
     static Motore*& gIstanza() { static Motore* m = nullptr; return m; }
+
+    static const UINT WM_TRAY_MENU_ENDED = WM_APP + 40;
+
+    static void CALLBACK eventoMenuTray(HWINEVENTHOOK, DWORD event, HWND, LONG, LONG, DWORD, DWORD) {
+        Motore* d = gIstanza();
+        if (!d) return;
+        if (event == EVENT_SYSTEM_MENUPOPUPSTART) {
+            d->trayMenuSawStart.store(true, std::memory_order_release);
+            d->trayMenuEventDepth.fetch_add(1, std::memory_order_acq_rel);
+        } else if (event == EVENT_SYSTEM_MENUPOPUPEND) {
+            const LONG previous = d->trayMenuEventDepth.fetch_sub(1, std::memory_order_acq_rel);
+            if (previous <= 1) {
+                d->trayMenuEventDepth.store(0, std::memory_order_release);
+                HWND target = d->pannello;
+                if (target) PostMessageW(target, WM_TRAY_MENU_ENDED, 0, 0);
+            }
+        }
+    }
+
+    void terminaMenuTray() {
+        trayMenuAperto = false;
+        trayMenuSawPopup = false;
+        trayMenuPopup = nullptr;
+        trayMenuSawStart.store(false, std::memory_order_release);
+        trayMenuEventDepth.store(0, std::memory_order_release);
+        if (trayMenuHook) {
+            UnhookWinEvent(trayMenuHook);
+            trayMenuHook = nullptr;
+        }
+        if (pannello) KillTimer(pannello, TIMER_TRAY_MENU);
+        if (altra.pannello) KillTimer(altra.pannello, TIMER_TRAY_MENU);
+    }
 
     // app lanciate dal dock e non ancora comparse (per il genio d'apertura)
     struct Lancio { std::wstring chiave, exe, aumid; double t; std::wstring sqPrima, sqDopo; };
@@ -3914,6 +3947,13 @@ private:
     // verso il pulsante da cui era nato e il centro di controllo torna avanti
     bool pRipreso = false;                // primo piano gia' ripreso una volta dopo l'apertura (vedi WM_ACTIVATE)
     bool pFuocoAvuto = false;             // il pannello ha avuto il primo piano almeno una volta da quando e' aperto
+    bool trayMenuAperto = false;          // il menu contestuale dell'icona tray e' aperto: non chiudere il Control Center
+    bool trayMenuSawPopup = false;
+    HWINEVENTHOOK trayMenuHook = nullptr;
+    std::atomic<LONG> trayMenuEventDepth{0};
+    std::atomic<bool> trayMenuSawStart{false};
+    double trayMenuStartedAt = 0, trayMenuLastPopupAt = 0;
+    HWND trayMenuForegroundBefore = nullptr, trayMenuPopup = nullptr;
     double phVis = 0, phVel = 0;          // altezza che si vede: va verso PH (quella della vista) con una molla
     int vistaPrima = P_NESSUNO; float phPrima = 0; double tVista = -1; bool vistaAvanti = true;
     D2D1_POINT_2F origineVista{}, origineRitorno{};
@@ -4321,7 +4361,8 @@ private:
         usa(0);
         if (centroDalDock && pannello && pannelloTipo != P_NESSUNO &&
             davanti && IsWindowVisible(pannello)) {
-            SetWindowPos(pannello, HWND_TOPMOST, 0, 0, 0, 0,
+            const HWND after = trayMenuAperto && trayMenuPopup ? trayMenuPopup : HWND_TOPMOST;
+            SetWindowPos(pannello, after, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
         usa(slot);

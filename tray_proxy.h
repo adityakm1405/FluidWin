@@ -12,6 +12,7 @@
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace dock::trayproxy {
@@ -121,6 +122,7 @@ inline std::vector<std::wstring> orderedRegistryKeys(HKEY root) {
 
 struct ProcessMap {
     std::unordered_map<DWORD, std::wstring> paths;
+    std::unordered_map<DWORD, std::vector<HWND>> windows;
     std::function<std::wstring(const std::wstring&)> normalize;
 };
 
@@ -143,20 +145,47 @@ inline void buildProcessMap(ProcessMap& map) {
     CloseHandle(snapshot);
 }
 
-struct WindowSearch {
-    const ProcessMap* processes = nullptr;
-    std::wstring executable;
-    std::vector<HWND> matches;
-};
-
-inline BOOL CALLBACK collectOwnerWindow(HWND window, LPARAM parameter) {
-    auto* search = (WindowSearch*)parameter;
+inline void addProcessWindow(ProcessMap& processes, HWND window) {
+    if (!window || !IsWindow(window)) return;
     DWORD pid = 0;
     GetWindowThreadProcessId(window, &pid);
-    auto it = search->processes->paths.find(pid);
-    if (it != search->processes->paths.end() && it->second == search->executable)
-        search->matches.push_back(window);
+    if (!pid || processes.paths.find(pid) == processes.paths.end()) return;
+
+    auto& windows = processes.windows[pid];
+    if (std::find(windows.begin(), windows.end(), window) == windows.end())
+        windows.push_back(window);
+}
+
+inline BOOL CALLBACK collectTopLevelProcessWindow(HWND window, LPARAM parameter) {
+    addProcessWindow(*(ProcessMap*)parameter, window);
     return TRUE;
+}
+
+inline void buildProcessWindowMap(ProcessMap& processes) {
+    // Ordinary top-level windows, including hidden/owner windows.
+    EnumWindows(collectTopLevelProcessWindow, (LPARAM)&processes);
+
+    // Message-only windows are not enumerated by EnumWindows. Notification
+    // icon owners such as display-driver services and monitoring utilities
+    // commonly register their callbacks on HWND_MESSAGE windows instead.
+    HWND previous = nullptr;
+    while ((previous = FindWindowExW(HWND_MESSAGE, previous, nullptr, nullptr)))
+        addProcessWindow(processes, previous);
+}
+
+inline std::vector<HWND> windowsForExecutable(const ProcessMap& processes,
+                                               const std::wstring& executable) {
+    std::vector<HWND> result;
+    for (const auto& [pid, path] : processes.paths) {
+        if (path != executable) continue;
+        auto found = processes.windows.find(pid);
+        if (found == processes.windows.end()) continue;
+        for (HWND window : found->second) {
+            if (IsWindow(window) && std::find(result.begin(), result.end(), window) == result.end())
+                result.push_back(window);
+        }
+    }
+    return result;
 }
 
 inline bool liveRectForGuid(const GUID& guid, RECT& bounds) {
@@ -199,6 +228,7 @@ inline Result enumerateLiveIcons(const std::function<std::wstring(const std::wst
     ProcessMap processes;
     processes.normalize = normalizePath;
     buildProcessMap(processes);
+    buildProcessWindowMap(processes);
 
     const std::vector<std::wstring> order = orderedRegistryKeys(root);
     int overflowIndex = 0;
@@ -232,15 +262,16 @@ inline Result enumerateLiveIcons(const std::function<std::wstring(const std::wst
         // can remain for days after an app removes its icon, so never display a
         // candidate unless Shell_NotifyIconGetRect confirms it still exists.
         bool active = false;
-        if (icon.hasGuid) {
+        if (icon.hasGuid)
             active = liveRectForGuid(icon.guid, icon.bounds);
-        } else if (icon.hasUid && !icon.executable.empty()) {
+
+        // Some applications register both an IconGuid and a legacy UID. If
+        // the GUID is absent/stale, also try the (hWnd, uID) identity.
+        if (!active && icon.hasUid && !icon.executable.empty()) {
             ++result.uidEntries;
-            WindowSearch search;
-            search.processes = &processes;
-            search.executable = normalizePath(icon.executable);
-            EnumWindows(collectOwnerWindow, (LPARAM)&search);
-            active = liveRectForUid(search.matches, icon.uid, icon.owner, icon.bounds);
+            const std::vector<HWND> windows = windowsForExecutable(
+                processes, normalizePath(icon.executable));
+            active = liveRectForUid(windows, icon.uid, icon.owner, icon.bounds);
         }
 
         if (active) {
@@ -388,6 +419,23 @@ inline bool showOverflowContextMenu(const Icon& icon) {
     Sleep(shown ? 120 : 0);
     ShowWindowAsync(outer, SW_HIDE);
     return shown;
+}
+
+inline HWND contextMenuWindow(HWND previousForeground) {
+    HWND menu = FindWindowW(L"#32768", nullptr); // standard Win32 popup-menu window
+    if (menu && IsWindowVisible(menu)) return menu;
+
+    HWND foreground = GetForegroundWindow();
+    if (foreground && foreground != previousForeground && IsWindowVisible(foreground)) {
+        const LONG_PTR style = GetWindowLongPtrW(foreground, GWL_STYLE);
+        if (style & WS_POPUP) return foreground;
+
+        HWND popup = GetLastActivePopup(foreground);
+        if (popup && popup != foreground && IsWindowVisible(popup) &&
+            (GetWindowLongPtrW(popup, GWL_STYLE) & WS_POPUP))
+            return popup;
+    }
+    return nullptr;
 }
 
 inline bool rightClickIcon(const Icon& icon) {

@@ -385,7 +385,8 @@ inline auto Motore::posizionaPannello(double k) -> void {
         allineaPannelloAlDock();
         const RECT r = rettPannello;
         aperturaVetroCentro = k;
-        SetWindowPos(pannello, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
+        const HWND after = trayMenuAperto && trayMenuPopup ? trayMenuPopup : HWND_TOPMOST;
+        SetWindowPos(pannello, after, r.left, r.top, r.right - r.left, r.bottom - r.top,
                      SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 
         // Read back the actual panel bounds after positioning. This keeps the join line
@@ -2545,8 +2546,36 @@ inline LRESULT CALLBACK Motore::procPannello(HWND h, UINT m, WPARAM w, LPARAM l)
             const int indice = d->elementi[e].indice;
             if (indice < 0 || indice >= (int)d->appSfondo.size()) return 0;
             const trayproxy::Icon tray = d->appSfondo[indice].tray;
-            d->nascondiPannello();
-            if (!trayproxy::rightClickIcon(tray)) d->apriCentro(P_SFONDO);
+
+            // Suppress the normal focus-loss close path until the app's native
+            // context menu has closed. This keeps the expanded Control Center alive.
+            d->trayMenuAperto = true;
+            d->trayMenuEventDepth.store(0, std::memory_order_release);
+            d->trayMenuSawStart.store(false, std::memory_order_release);
+            d->trayMenuSawPopup = false;
+            d->trayMenuPopup = nullptr;
+            d->trayMenuStartedAt = d->adesso();
+            d->trayMenuLastPopupAt = 0;
+            d->trayMenuForegroundBefore = GetForegroundWindow();
+            if (d->trayMenuHook) UnhookWinEvent(d->trayMenuHook);
+            d->trayMenuHook = SetWinEventHook(
+                EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPEND, nullptr,
+                d->eventoMenuTray, 0, 0, WINEVENT_OUTOFCONTEXT);
+            SetTimer(h, TIMER_TRAY_MENU, 60, nullptr);
+
+            // The Control Center must momentarily stop covering the taskbar hit
+            // target, but do not call nascondiPannello(): that resets the panel
+            // type/animation state and was the reason it collapsed after a tray click.
+            const bool panelVisible = d->pannello && IsWindowVisible(d->pannello);
+            const bool glassVisible = d->vetroPannello && IsWindowVisible(d->vetroPannello);
+            if (panelVisible) ShowWindow(d->pannello, SW_HIDE);
+            if (glassVisible) ShowWindow(d->vetroPannello, SW_HIDE);
+
+            trayproxy::rightClickIcon(tray);
+
+            if (glassVisible) ShowWindow(d->vetroPannello, SW_SHOWNOACTIVATE);
+            if (panelVisible) ShowWindow(d->pannello, SW_SHOWNOACTIVATE);
+            d->pDirty = true;
             return 0;
         }
         case WM_MOUSEWHEEL:
@@ -2559,7 +2588,38 @@ inline LRESULT CALLBACK Motore::procPannello(HWND h, UINT m, WPARAM w, LPARAM l)
         case WM_CHAR:
             if (d->pannelloTipo == P_WIDGET && d->wCitta && !d->pChiusura && w != 27) d->carattereCitta((wchar_t)w);
             return 0;
+        case WM_TRAY_MENU_ENDED:
+            if (d->trayMenuEventDepth.load(std::memory_order_acquire) <= 0)
+                d->terminaMenuTray();
+            return 0;
         case WM_TIMER:
+            if (w == TIMER_TRAY_MENU) {
+                const HWND popup = trayproxy::contextMenuWindow(d->trayMenuForegroundBefore);
+                if (popup) {
+                    d->trayMenuSawPopup = true;
+                    d->trayMenuLastPopupAt = d->adesso();
+                    if (popup != d->trayMenuPopup) {
+                        d->trayMenuPopup = popup;
+                        // Z-order: native app menu, Control Center, its glass, then dock.
+                        if (d->vetroPannello && IsWindowVisible(d->vetroPannello))
+                            SetWindowPos(d->vetroPannello, popup, 0, 0, 0, 0,
+                                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                        if (d->pannello && IsWindowVisible(d->pannello))
+                            SetWindowPos(d->pannello, popup, 0, 0, 0, 0,
+                                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                    }
+                }
+
+                const bool sawStart = d->trayMenuSawStart.load(std::memory_order_acquire);
+                const LONG depth = d->trayMenuEventDepth.load(std::memory_order_acquire);
+                const double now = d->adesso();
+                if ((sawStart && depth <= 0) ||
+                    (!sawStart && !d->trayMenuSawPopup && now - d->trayMenuStartedAt > 2.5) ||
+                    (d->trayMenuSawPopup && !popup && now - d->trayMenuLastPopupAt > 0.25)) {
+                    d->terminaMenuTray();
+                }
+                return 0;
+            }
             if (w == TIMER_CITTA) {
                 if (d->pannelloTipo == P_WIDGET && d->wCitta && !d->pChiusura) d->passoCitta();
                 else KillTimer(h, TIMER_CITTA);
@@ -2581,6 +2641,7 @@ inline LRESULT CALLBACK Motore::procPannello(HWND h, UINT m, WPARAM w, LPARAM l)
         case WM_CLOSE: d->chiudiTutte(); return 0;   // Alt+F4: come Esc (la finestra non si distrugge, si riusa)
         // il fuoco va altrove (non all'altra carta): si chiudono tutte e due, una dopo l'altra
         case WM_ACTIVATE:
+            if (d->trayMenuAperto) return 0; // popup originale della tray: il Control Center resta aperto
             if (LOWORD(w) != WA_INACTIVE && h == d->pannello) d->pFuocoAvuto = true;
             if (LOWORD(w) == WA_INACTIVE && !d->schedaFinestra((HWND)l)) {
                 // primo piano perso appena aperto e senza nessun clic: e' Windows che lo rimbalza, non l'utente che va altrove
