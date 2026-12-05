@@ -2210,9 +2210,10 @@ inline auto Motore::leggiAppSfondo() -> void {
     inSottofondo([ris] { *ris = elencaAppSfondo(); }, [this, ris] {
         lavoroSfondo = false;
         for (auto& a : *ris) {
-            // La lista arriva solo dagli elementi UIA live; il registro fornisce solo l'icona.
-            if (!a.exe.empty() && !a.chiaveReg.empty()) chiaviSfondo[a.exe] = a.chiaveReg;
-            a.icona = fotoIconaSfondo(a.exe, a.chiaveReg);
+            // A registry snapshot can still be used even if the UIA live button
+            // could not be mapped to an executable path.
+            if (!a.chiaveReg.empty() && !a.exe.empty()) chiaviSfondo[a.exe] = a.chiaveReg;
+            a.icona = a.chiaveReg.empty() ? nullptr : fotoIconaSfondo(a.exe, a.chiaveReg);
             if (!a.icona && !a.exe.empty()) a.icona = iconaSfondo(a.exe, nullptr, a.chiaveReg.c_str());
         }
         appSfondo = std::move(*ris);
@@ -2238,97 +2239,29 @@ inline auto Motore::altezzaSfondo() const -> float {
 inline auto Motore::elencaAppSfondo() -> std::vector<AppSfondo> {
     const trayproxy::Result scansione = trayproxy::enumerateLiveIcons();
 
-    // Prefer the live UI Automation list when Explorer exposes its tray icon nodes.
-    // On some Windows 11 builds, however, the taskbar UIA tree contains only the
-    // outer XAML host and no NotifyIconView children. In that case use the proven
-    // registry + running-process path below instead of returning an empty panel.
-    if (!scansione.icons.empty()) {
-        struct DatoRegistro {
-            std::wstring percorso, tooltip, sottochiave;
-        };
-        std::vector<DatoRegistro> registro;
-        HKEY radice = nullptr;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings", 0, KEY_READ, &radice) == ERROR_SUCCESS) {
-            for (DWORD i = 0;; ++i) {
-                wchar_t sotto[256]{};
-                DWORD n = (DWORD)std::size(sotto);
-                if (RegEnumKeyExW(radice, i, sotto, &n, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
-                wchar_t percorso[1024]{}, tooltip[512]{};
-                DWORD bytes = sizeof(percorso);
-                if (RegGetValueW(radice, sotto, L"ExecutablePath", RRF_RT_REG_SZ, nullptr, percorso, &bytes) != ERROR_SUCCESS) continue;
-                bytes = sizeof(tooltip);
-                RegGetValueW(radice, sotto, L"InitialTooltip", RRF_RT_REG_SZ, nullptr, tooltip, &bytes);
-                registro.push_back({risolviCartella(percorso), tooltip, sotto});
-            }
-            RegCloseKey(radice);
+    // The UIA areas are the source of truth. The per-user registry contains
+    // historical tray registrations, so it is consulted only to map a live
+    // button to its stored icon snapshot/executable, never to create a list item.
+    struct DatoRegistro {
+        std::wstring percorso, tooltip, sottochiave;
+    };
+    std::vector<DatoRegistro> registro;
+    HKEY radice = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings", 0, KEY_READ, &radice) == ERROR_SUCCESS) {
+        for (DWORD i = 0;; ++i) {
+            wchar_t sotto[256]{};
+            DWORD n = (DWORD)std::size(sotto);
+            if (RegEnumKeyExW(radice, i, sotto, &n, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+
+            wchar_t percorso[1024]{}, tooltip[512]{};
+            DWORD bytes = sizeof(percorso);
+            if (RegGetValueW(radice, sotto, L"ExecutablePath", RRF_RT_REG_SZ, nullptr, percorso, &bytes) != ERROR_SUCCESS) continue;
+            bytes = sizeof(tooltip);
+            RegGetValueW(radice, sotto, L"InitialTooltip", RRF_RT_REG_SZ, nullptr, tooltip, &bytes);
+            registro.push_back({risolviCartella(percorso), tooltip, sotto});
         }
-
-        wchar_t buf[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, buf, MAX_PATH);
-        const std::wstring proprio = minuscolo(buf);
-        GetWindowsDirectoryW(buf, MAX_PATH);
-        const std::wstring dirWin = minuscolo(buf) + L"\\";
-
-        std::vector<AppSfondo> nuove;
-        for (const auto& live : scansione.icons) {
-            AppSfondo a;
-            a.nome = nomeDaTooltip(live.name);
-            if (a.nome.empty()) a.nome = live.name;
-            a.rettTray = live.bounds;
-            a.idTray = live.className + L"|" + live.automationId + L"|" + live.name + L"|" +
-                       std::to_wstring(live.bounds.left) + L"," + std::to_wstring(live.bounds.top);
-
-            const std::wstring wanted = minuscolo(nomeDaTooltip(live.name));
-            const DatoRegistro* match = nullptr;
-            for (const auto& saved : registro) {
-                if (wanted.empty()) continue;
-                const std::wstring savedTip = minuscolo(nomeDaTooltip(saved.tooltip));
-                if (!savedTip.empty() && savedTip == wanted) {
-                    match = &saved;
-                    break;
-                }
-            }
-
-            if (match) {
-                a.exe = minuscolo(match->percorso);
-                a.chiaveReg = match->sottochiave;
-            }
-
-            if (a.exe == proprio) a.avvio = L"*fluidwin";
-            else if (a.exe.find(L"securityhealthsystray") != std::wstring::npos) a.avvio = L"windowsdefender:";
-            else if (!a.exe.empty() && a.exe.rfind(dirWin, 0) == 0) a.avvio = L"";
-            else if (!a.exe.empty() && a.exe.find(L"\\windowsapps\\") != std::wstring::npos) a.avvio = avvioPacchetto(a.exe);
-            else if (!a.exe.empty()) a.avvio = a.exe;
-            else a.avvio = L"*unmapped";
-
-            nuove.push_back(std::move(a));
-        }
-
-        std::sort(nuove.begin(), nuove.end(), [](const AppSfondo& a, const AppSfondo& b) {
-            if (minuscolo(a.nome) != minuscolo(b.nome)) return minuscolo(a.nome) < minuscolo(b.nome);
-            return a.idTray < b.idTray;
-        });
-        return nuove;
+        RegCloseKey(radice);
     }
-
-    // Compatibility fallback: the Windows 11 UIA provider did not expose any
-    // NotifyIconView nodes, so discover registered notification-area apps whose
-    // processes are currently running. This is the same source used by the
-    // working pre-prototype implementation; it avoids showing stale registry
-    // entries for applications that are no longer running.
-    std::unordered_set<std::wstring> attivi;
-    HANDLE sn = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    PROCESSENTRY32W pe{};
-    pe.dwSize = sizeof(pe);
-    if (sn != INVALID_HANDLE_VALUE && Process32FirstW(sn, &pe)) do {
-        if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID)) {
-            wchar_t percorso[MAX_PATH]{};
-            DWORD n = MAX_PATH;
-            if (QueryFullProcessImageNameW(p, 0, percorso, &n)) attivi.insert(minuscolo(percorso));
-            CloseHandle(p);
-        }
-    } while (Process32NextW(sn, &pe));
-    if (sn != INVALID_HANDLE_VALUE) CloseHandle(sn);
 
     wchar_t buf[MAX_PATH]{};
     GetModuleFileNameW(nullptr, buf, MAX_PATH);
@@ -2337,51 +2270,50 @@ inline auto Motore::elencaAppSfondo() -> std::vector<AppSfondo> {
     const std::wstring dirWin = minuscolo(buf) + L"\\";
 
     std::vector<AppSfondo> nuove;
-    HKEY radice = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings", 0, KEY_READ, &radice) == ERROR_SUCCESS) {
-        for (DWORD i = 0;; ++i) {
-            wchar_t sotto[256]{};
-            DWORD n = (DWORD)std::size(sotto);
-            if (RegEnumKeyExW(radice, i, sotto, &n, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+    for (const auto& live : scansione.icons) {
+        AppSfondo a;
+        a.nomeTray = live.name;
+        a.nome = nomeDaTooltip(live.name);
+        if (a.nome.empty()) a.nome = live.name;
+        a.automationId = live.automationId;
+        a.rettTray = live.bounds;
+        a.overflow = live.overflow;
+        a.idTray = live.className + L"|" + live.automationId + L"|" + live.name + L"|" +
+                   std::to_wstring(live.bounds.left) + L"," + std::to_wstring(live.bounds.top);
 
-            wchar_t percorso[1024]{};
-            DWORD bytes = sizeof(percorso);
-            if (RegGetValueW(radice, sotto, L"ExecutablePath", RRF_RT_REG_SZ, nullptr, percorso, &bytes) != ERROR_SUCCESS) continue;
-
-            const std::wstring exe = minuscolo(risolviCartella(percorso));
-            if (!attivi.count(exe) || exe == dirWin + L"explorer.exe") continue;
-            if (std::any_of(nuove.begin(), nuove.end(), [&](const AppSfondo& a) { return a.exe == exe; })) continue;
-
-            wchar_t tooltip[512]{};
-            bytes = sizeof(tooltip);
-            RegGetValueW(radice, sotto, L"InitialTooltip", RRF_RT_REG_SZ, nullptr, tooltip, &bytes);
-
-            AppSfondo a;
-            a.exe = exe;
-            a.nome = exe == proprio
-                ? L"FluidWin"
-                : exe.find(L"securityhealthsystray") != std::wstring::npos
-                    ? testi::t(L"Sicurezza di Windows", L"Windows Security")
-                    : nomeDaTooltip(tooltip);
-            if (a.nome.empty()) a.nome = nomeExe(exe);
-            a.chiaveReg = sotto;
-
-            if (exe == proprio) a.avvio = L"*fluidwin";
-            else if (exe.find(L"securityhealthsystray") != std::wstring::npos) a.avvio = L"windowsdefender:";
-            else if (exe.rfind(dirWin, 0) == 0) a.avvio = L"";
-            else if (exe.find(L"\\windowsapps\\") != std::wstring::npos) a.avvio = avvioPacchetto(exe);
-            else a.avvio = exe;
-
-            nuove.push_back(std::move(a));
+        const std::wstring wanted = minuscolo(nomeDaTooltip(live.name));
+        const DatoRegistro* match = nullptr;
+        for (const auto& saved : registro) {
+            if (wanted.empty()) continue;
+            const std::wstring savedTip = minuscolo(nomeDaTooltip(saved.tooltip));
+            if (!savedTip.empty() && savedTip == wanted) {
+                match = &saved;
+                break;
+            }
         }
-        RegCloseKey(radice);
+
+        if (match) {
+            a.exe = minuscolo(match->percorso);
+            a.chiaveReg = match->sottochiave;
+        }
+
+        if (a.exe == proprio) a.avvio = L"*fluidwin";
+        else if (a.exe.find(L"securityhealthsystray") != std::wstring::npos) a.avvio = L"windowsdefender:";
+        else if (!a.exe.empty() && a.exe.rfind(dirWin, 0) == 0) a.avvio = L"";
+        else if (!a.exe.empty() && a.exe.find(L"\\windowsapps\\") != std::wstring::npos) a.avvio = avvioPacchetto(a.exe);
+        else if (!a.exe.empty()) a.avvio = a.exe;
+        else a.avvio = L"*unmapped";
+
+        nuove.push_back(std::move(a));
     }
 
     std::sort(nuove.begin(), nuove.end(), [](const AppSfondo& a, const AppSfondo& b) {
-        return minuscolo(a.nome) < minuscolo(b.nome);
+        if (minuscolo(a.nome) != minuscolo(b.nome)) return minuscolo(a.nome) < minuscolo(b.nome);
+        return a.idTray < b.idTray;
     });
     return nuove;
 }
+
 inline auto Motore::leggiUscita() -> void {
     static const PROPERTYKEY NOME_DISPOSITIVO = {{0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
     nomeUscita.clear();
@@ -2653,22 +2585,22 @@ inline LRESULT CALLBACK Motore::procPannello(HWND h, UINT m, WPARAM w, LPARAM l)
             d->pPremuto = -1; d->pDirty = true;
             return 0;
         }
-        case WM_RBUTTONUP: {   // app in background: menu con l'alternativa del pannello di Windows
+        case WM_RBUTTONUP: {   // inoltra il vero clic destro all'icona della barra notifiche di Windows
             const int e = d->elementoIn(x, y);
             if (e >= 0 && d->elementi[e].azione == A_RETE) { d->chiudiPannello(); apriPagina(L"ms-settings:network-status"); return 0; }
             if (e >= 0 && d->elementi[e].azione == A_BLUETOOTH) { d->chiudiPannello(); apriPagina(L"ms-settings:bluetooth"); return 0; }
             if (e < 0 || d->elementi[e].azione != A_APP) return 0;
-            POINT pt{(LONG)x, (LONG)y}; ClientToScreen(h, &pt);
+
             const int indice = d->elementi[e].indice;
-            const std::wstring exe = indice >= 0 && indice < (int)d->appSfondo.size() ? d->appSfondo[indice].exe : L"";
-            const int s = (int)d->menuScheda({menu::voce(testi::t(L"Apri", L"Open"), 1), menu::separatore(),
-                                               menu::voce(testi::t(L"Altre opzioni (pannello di Windows)", L"More options (Windows panel)"), 2)}, pt, h);
-            // nel frattempo l'elenco puo' essere stato riletto (in ordine di nome): si ritrova la stessa app
-            if (s == 1) {
-                for (size_t k = 0; k < d->appSfondo.size(); k++)
-                    if (d->appSfondo[k].exe == exe) { d->eseguiPannello(Elemento{{}, A_APP, (int)k}); break; }
+            if (indice < 0 || indice >= (int)d->appSfondo.size()) return 0;
+            const AppSfondo app = d->appSfondo[indice];
+            d->nascondiPannello(); // libera il rettangolo del dock/centro prima del clic reale
+            if (!trayproxy::rightClickIcon(app.nomeTray, app.automationId, app.overflow)) {
+                // UIA può perdere un elemento se Explorer ricrea la XAML island proprio
+                // mentre il menu viene richiesto: riapri la vista per non lasciare l'utente
+                // senza il pannello.
+                d->apriCentro(P_SFONDO);
             }
-            else if (s == 2) { d->chiudiPannello(); d->pannelloWindows(); }
             return 0;
         }
         case WM_MOUSEWHEEL:
