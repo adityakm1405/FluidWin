@@ -4201,7 +4201,7 @@ private:
     std::unordered_map<std::wstring, std::wstring> chiaviSfondo;   // eseguibile -> sottochiave di NotifyIconSettings
     ID2D1Bitmap* iconaSfondo(const std::wstring& exe, HKEY, const wchar_t* sotto);
 
-    ID2D1Bitmap* fotoIconaSfondo(const std::wstring& exe, const std::wstring& sottochiave);
+    ID2D1Bitmap* fotoIconaSfondo(const std::wstring& exe, const std::wstring& sottochiave = L"");
 
     static std::wstring avvioPacchetto(const std::wstring& exe);
 
