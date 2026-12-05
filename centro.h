@@ -2563,18 +2563,10 @@ inline LRESULT CALLBACK Motore::procPannello(HWND h, UINT m, WPARAM w, LPARAM l)
                 d->eventoMenuTray, 0, 0, WINEVENT_OUTOFCONTEXT);
             SetTimer(h, TIMER_TRAY_MENU, 60, nullptr);
 
-            // The Control Center must momentarily stop covering the taskbar hit
-            // target, but do not call nascondiPannello(): that resets the panel
-            // type/animation state and was the reason it collapsed after a tray click.
-            const bool panelVisible = d->pannello && IsWindowVisible(d->pannello);
-            const bool glassVisible = d->vetroPannello && IsWindowVisible(d->vetroPannello);
-            if (panelVisible) ShowWindow(d->pannello, SW_HIDE);
-            if (glassVisible) ShowWindow(d->vetroPannello, SW_HIDE);
-
-            trayproxy::rightClickIcon(tray);
-
-            if (glassVisible) ShowWindow(d->vetroPannello, SW_SHOWNOACTIVATE);
-            if (panelVisible) ShowWindow(d->pannello, SW_SHOWNOACTIVATE);
+            // Keep the Control Center visible. rightClickIcon temporarily places
+            // it behind the real taskbar hit target instead of hiding the panel
+            // and making every tray app icon disappear for a frame.
+            trayproxy::rightClickIcon(tray, d->pannello, d->vetroPannello);
             d->pDirty = true;
             return 0;
         }

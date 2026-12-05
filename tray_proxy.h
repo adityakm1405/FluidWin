@@ -438,27 +438,102 @@ inline HWND contextMenuWindow(HWND previousForeground) {
     return nullptr;
 }
 
-inline bool rightClickIcon(const Icon& icon) {
+inline HWND taskbarForIcon(const std::vector<std::pair<HWND, bool>>& taskbars,
+                              const RECT& iconBounds) {
+    const POINT center{
+        iconBounds.left + (iconBounds.right - iconBounds.left) / 2,
+        iconBounds.top + (iconBounds.bottom - iconBounds.top) / 2
+    };
+
+    for (const auto& [window, wasVisible] : taskbars) {
+        (void)wasVisible;
+        RECT bounds{};
+        if (IsWindow(window) && IsWindowVisible(window) &&
+            GetWindowRect(window, &bounds) && PtInRect(&bounds, center))
+            return window;
+    }
+
+    for (const auto& [window, wasVisible] : taskbars) {
+        (void)wasVisible;
+        if (IsWindow(window) && IsWindowVisible(window)) return window;
+    }
+    return nullptr;
+}
+
+// Keep the Control Center rendered while the hidden taskbar receives the real
+// mouse input. The Shell taskbar is placed above the panel in the Z-order for
+// the duration of the click; hiding the panel here caused the tray row to blink.
+inline void placePanelBehindTaskbar(HWND panel, HWND glass, HWND taskbar) {
+    if (!taskbar || !IsWindow(taskbar)) return;
+    const UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+
+    // Notification-area taskbars are normally topmost. Reassert that state so
+    // inserting the still-visible Control Center behind one does not demote it.
+    SetWindowPos(taskbar, HWND_TOPMOST, 0, 0, 0, 0, flags);
+    if (panel && IsWindowVisible(panel))
+        SetWindowPos(panel, taskbar, 0, 0, 0, 0, flags);
+    if (glass && IsWindowVisible(glass))
+        SetWindowPos(glass, panel && IsWindowVisible(panel) ? panel : taskbar,
+                     0, 0, 0, 0, flags);
+}
+
+inline void restorePanelAfterTrayClick(HWND panel, HWND glass, HWND previousForeground) {
+    const UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    HWND popup = contextMenuWindow(previousForeground);
+
+    if (popup) {
+        // Keep the native application's popup above the Control Center.
+        if (glass && IsWindowVisible(glass))
+            SetWindowPos(glass, popup, 0, 0, 0, 0, flags);
+        if (panel && IsWindowVisible(panel))
+            SetWindowPos(panel, popup, 0, 0, 0, 0, flags);
+    } else {
+        if (panel && IsWindowVisible(panel))
+            SetWindowPos(panel, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        if (glass && IsWindowVisible(glass))
+            SetWindowPos(glass, panel && IsWindowVisible(panel) ? panel : HWND_TOPMOST,
+                         0, 0, 0, 0, flags);
+    }
+}
+
+inline bool rightClickIcon(const Icon& icon, HWND panel = nullptr, HWND glass = nullptr) {
     std::vector<std::pair<HWND, bool>> taskbars;
     revealTaskbars(taskbars);
+
+    const HWND previousForeground = GetForegroundWindow();
+    RECT targetBounds = icon.bounds;
+    const HWND taskbar = taskbarForIcon(taskbars, targetBounds);
+    placePanelBehindTaskbar(panel, glass, taskbar);
+
     struct Cleanup {
         std::vector<std::pair<HWND, bool>>& windows;
-        ~Cleanup() { restoreTaskbars(windows); }
-    } cleanup{taskbars};
+        HWND panel;
+        HWND glass;
+        HWND previousForeground;
+        ~Cleanup() {
+            // Restore the panel's normal topmost placement before hiding the
+            // temporary taskbar, so its content never disappears/reappears.
+            restorePanelAfterTrayClick(panel, glass, previousForeground);
+            restoreTaskbars(windows);
+        }
+    } cleanup{taskbars, panel, glass, previousForeground};
 
-    if (icon.overflow) {
-        if (showOverflowContextMenu(icon)) return true;
+    bool opened = false;
+    if (icon.overflow)
+        opened = showOverflowContextMenu(icon);
+
+    if (!opened) {
+        bool active = false;
+        if (icon.hasGuid) active = liveRectForGuid(icon.guid, targetBounds);
+        else if (icon.hasUid && icon.owner) {
+            HWND owner = nullptr;
+            active = liveRectForUid({icon.owner}, icon.uid, owner, targetBounds);
+        }
+        if (!active) targetBounds = icon.bounds;
+        opened = sendRightClick(targetBounds);
     }
 
-    RECT currentBounds{};
-    bool active = false;
-    if (icon.hasGuid) active = liveRectForGuid(icon.guid, currentBounds);
-    else if (icon.hasUid && icon.owner) {
-        HWND owner = nullptr;
-        active = liveRectForUid({icon.owner}, icon.uid, owner, currentBounds);
-    }
-    if (!active) currentBounds = icon.bounds;
-    return sendRightClick(currentBounds);
+    return opened;
 }
 
 } // namespace dock::trayproxy
