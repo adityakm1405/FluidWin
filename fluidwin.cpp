@@ -687,6 +687,7 @@ static void mostraBarreWindows(bool si) {
 // ricrea la barra del secondo schermo gia' visibile (cambi di schermo, riavvio di Explorer) e quell'evento non arriva;
 // la barra restava li', a scomparsa, e risaliva insieme al dock col mouse in fondo al secondo schermo
 static void rinascondiBarreWindows() {
+    if (dock::trayproxy::scanning.load(std::memory_order_acquire)) return;
     for (const wchar_t* cls : {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"}) {
         HWND t = nullptr;
         while ((t = FindWindowExW(nullptr, t, cls, nullptr)))
@@ -3391,7 +3392,8 @@ static void gestisciEvento(DWORD ev, HWND h) {
             suNuovaFinestra(h);   // finestra che si apre: esce dall'icona del dock o cresce dal centro
             // la barra di Windows prova a ricomparire (Explorer riavviato, pannelli di sistema): resta nascosta
             wchar_t c[32] = L""; GetClassNameW(h, c, 32);
-            if (gDockOk && (!wcscmp(c, L"Shell_TrayWnd") || !wcscmp(c, L"Shell_SecondaryTrayWnd"))) {
+            if (gDockOk && !dock::trayproxy::scanning.load(std::memory_order_acquire) &&
+                (!wcscmp(c, L"Shell_TrayWnd") || !wcscmp(c, L"Shell_SecondaryTrayWnd"))) {
                 // (succede a ogni riduzione e ripristino: Windows la rimette per 7-8 ms, in posizione "a scomparsa", cioe'
                 // 2 px in fondo allo schermo per un fotogramma; misurato con barra.ps1. Impedirlo vorrebbe dire cambiare
                 // stile o trasparenza alla barra di Explorer da fuori: non vale il rischio. Nel registro un riepilogo)

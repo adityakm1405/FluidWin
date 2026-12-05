@@ -31,6 +31,7 @@
 #include "superficie_dock.h"
 #include "gpu.h"
 #include "pool.h"
+#include "tray_proxy.h"
 #include "altrui.h"
 #include "widget.h"
 #include "jumplist.h"
@@ -3860,7 +3861,11 @@ private:
     std::unordered_map<std::wstring, ID2D1Bitmap1*> iconeN;   // per AppUserModelID (nullptr = provata, nessuna icona)
     std::unordered_map<std::wstring, std::wstring> iconeNDaExe;   // eseguibile chiesto al posto dell'AppUserModelID -> AppUserModelID
     IDWriteTextFormat* fmtGrande = nullptr;
-    struct AppSfondo { std::wstring nome, exe, avvio, chiaveReg; ID2D1Bitmap* icona = nullptr; };
+    struct AppSfondo {
+        std::wstring nome, exe, avvio, chiaveReg, idTray;
+        RECT rettTray{};
+        ID2D1Bitmap* icona = nullptr;
+    };
     struct Elemento { D2D1_RECT_F r; Azione azione; int indice; };
 
     HWND pannello = nullptr, vetroPannello = nullptr;
@@ -4196,7 +4201,7 @@ private:
     std::unordered_map<std::wstring, std::wstring> chiaviSfondo;   // eseguibile -> sottochiave di NotifyIconSettings
     ID2D1Bitmap* iconaSfondo(const std::wstring& exe, HKEY, const wchar_t* sotto);
 
-    ID2D1Bitmap* fotoIconaSfondo(const std::wstring& exe);
+    ID2D1Bitmap* fotoIconaSfondo(const std::wstring& exe, const std::wstring& sottochiave);
 
     static std::wstring avvioPacchetto(const std::wstring& exe);
 
