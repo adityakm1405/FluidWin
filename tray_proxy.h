@@ -99,7 +99,7 @@ inline void addCandidate(Result& result, IUIAutomationElement* element) {
         if (name.empty()) {
             IUIAutomationLegacyIAccessiblePattern* legacy = nullptr;
             if (SUCCEEDED(element->GetCurrentPatternAs(UIA_LegacyIAccessiblePatternId,
-                    __uuidof(IUIAutomationLegacyIAccessiblePattern), (void**)&legacy)) && legacy) {
+                    IID_IUIAutomationLegacyIAccessiblePattern, (void**)&legacy)) && legacy) {
                 BSTR oldName = nullptr;
                 if (SUCCEEDED(legacy->get_CurrentName(&oldName)) && oldName) {
                     name = oldName;
